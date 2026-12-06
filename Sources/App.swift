@@ -34,7 +34,9 @@ import AVFoundation
         let w = UIWindow(frame: UIScreen.main.bounds)
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
-        cfg.mediaTypesRequiringUserAction = []
+        let prefs = WKWebpagePreferences()
+        prefs.allowsContentJavaScript = true
+        cfg.defaultWebpagePreferences = prefs
         cfg.websiteDataStore = .default()
         cfg.userContentController.addUserScript(
             WKUserScript(source: Self.injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
