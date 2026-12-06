@@ -22,7 +22,13 @@ jobs:
 
       - name: Build unsigned IPA (device)
         run: |
-          xcodebuild -project SIMBridge.xcodeproj -scheme SIMBridge -sdk iphoneos -configuration Release -archivePath build/SIMBridge.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CLEAN=NO
+          xcodebuild -project SIMBridge.xcodeproj -scheme SIMBridge -sdk iphoneos -configuration Release -archivePath build/SIMBridge.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CLEAN=NO 2>&1 | tee /tmp/xc.log || true
+          echo "===== ERRORS ====="
+          grep -n "error:" /tmp/xc.log | head -40 || true
+          test -d build/SIMBridge.xcarchive/Products/Applications/SIMBridge.app
+
+      - name: Package IPA
+        run: |
           mkdir -p Payload
           cp -R build/SIMBridge.xcarchive/Products/Applications/SIMBridge.app Payload/
           zip -qry SIMBridge-iOS-unsigned.ipa Payload
@@ -34,12 +40,3 @@ jobs:
           name: SIMBridge-iOS-unsigned-ipa
           path: SIMBridge-iOS-unsigned.ipa
           if-no-files-found: error
-
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcodebuild-log
-          path: |
-            ~/Library/Developer/Xcode/DerivedData/**/*.xcactivitylog
-          if-no-files-found: ignore
