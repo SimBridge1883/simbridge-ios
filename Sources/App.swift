@@ -208,7 +208,7 @@ import AVFoundation
     func webView(_ webView: WKWebView,
                  requestMediaCapturePermissionFor initiatedByFrame: WKFrameInfo,
                  type: WKMediaCaptureType,
-                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+                 decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
         decisionHandler(.grant)
     }
 
