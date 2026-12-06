@@ -13,7 +13,7 @@ import AVFoundation
 /// - CallKit bridge (CallCenter.swift): the injected script reports the
 ///   page's ring/answer/decline/disarm events, and CallKit shows the real
 ///   native call card with a loud ringtone and native Answer/Decline.
-final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+@main final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     var window: UIWindow?
     static weak var shared: AppDelegate?
 
