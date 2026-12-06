@@ -1,0 +1,46 @@
+name: SIMBridge
+options:
+  bundleIdPrefix: com.simbridge
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SIMBridge:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Resources
+    info:
+      path: Support/Info.plist
+      properties:
+        CFBundleDisplayName: SIMBridge
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
+          - voip
+        NSMicrophoneUsageDescription: "SIMBridge uses the microphone so your voice reaches calls on your Android phone."
+        NSLocalNetworkUsageDescription: "SIMBridge connects to the SIMBridge service on your Android phone over the local network."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.ios
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+schemes:
+  SIMBridge:
+    build:
+      targets:
+        SIMBridge: all
+    run:
+      config: Debug
+    archive:
+      config: Release
