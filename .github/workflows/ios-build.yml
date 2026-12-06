@@ -1,0 +1,45 @@
+name: iOS unsigned build
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Convert ringtone to .caf (CallKit)
+        run: afconvert -f caff -d LEI16 Resources/ringtone.wav Resources/ringtone.caf
+
+      - name: Build unsigned IPA (device)
+        run: |
+          xcodebuild -project SIMBridge.xcodeproj -scheme SIMBridge -sdk iphoneos -configuration Release -archivePath build/SIMBridge.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CLEAN=NO
+          mkdir -p Payload
+          cp -R build/SIMBridge.xcarchive/Products/Applications/SIMBridge.app Payload/
+          zip -qry SIMBridge-iOS-unsigned.ipa Payload
+          ls -la SIMBridge-iOS-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SIMBridge-iOS-unsigned-ipa
+          path: SIMBridge-iOS-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/**/*.xcactivitylog
+          if-no-files-found: ignore
