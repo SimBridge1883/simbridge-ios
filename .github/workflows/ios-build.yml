@@ -22,22 +22,26 @@ jobs:
 
       - name: Build unsigned IPA (device)
         run: |
-          set -o pipefail
           xcodebuild -project SIMBridge.xcodeproj -scheme SIMBridge -sdk iphoneos -configuration Release -archivePath build/SIMBridge.xcarchive archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CLEAN=NO 2>&1 | tee /tmp/xc.log || true
           echo "===== ERRORS ====="
-          grep -E "error:" /tmp/xc.log | head -40 || true
-          grep -E "error:" /tmp/xc.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-          if ! test -d build/SIMBridge.xcarchive/Products/Applications/SIMBridge.app; then
+          ERRS=$(grep -E "error:" /tmp/xc.log | head -8 || true)
+          echo "$ERRS"
+          if [ -n "$ERRS" ]; then
+            echo "$ERRS" | while IFS= read -r line; do echo "::error::$line"; done || true
+          fi
+          APP_PATH="$(find build/SIMBridge.xcarchive -type d -name '*.app' 2>/dev/null | head -1 || true)"
+          echo "APP_PATH=$APP_PATH"
+          if [ -z "$APP_PATH" ]; then
             echo "===== APP MISSING — LOG TAIL ====="
-            ls -la build/SIMBridge.xcarchive/Products/Applications/ || true
-            tail -30 /tmp/xc.log | while IFS= read -r line; do echo "::error::TAIL | $line"; done
+            tail -25 /tmp/xc.log | while IFS= read -r line; do echo "::error::TAIL | $line"; done || true
             exit 1
           fi
 
       - name: Package IPA
         run: |
+          APP_PATH="$(find build/SIMBridge.xcarchive -type d -name '*.app' 2>/dev/null | head -1 || true)"
           mkdir -p Payload
-          cp -R build/SIMBridge.xcarchive/Products/Applications/SIMBridge.app Payload/
+          cp -R "$APP_PATH" Payload/
           zip -qry SIMBridge-iOS-unsigned.ipa Payload
           ls -la SIMBridge-iOS-unsigned.ipa
 
@@ -47,3 +51,11 @@ jobs:
           name: SIMBridge-iOS-unsigned-ipa
           path: SIMBridge-iOS-unsigned.ipa
           if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: /tmp/xc.log
+          if-no-files-found: ignore
