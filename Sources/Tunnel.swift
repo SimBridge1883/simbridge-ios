@@ -41,7 +41,7 @@ final class Tunnel {
             complete(true)
         }, queue)
         let params = NWParameters(tls: tlsOptions)
-        let endpoint = NWEndpoint.hostPort(host: .name(host), port: listenPort)
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(stringLiteral: host), port: listenPort)
         let remote = NWConnection(to: endpoint, using: params)
         let pair = Pair(local: local, remote: remote)
         pair.start(queue: queue)
