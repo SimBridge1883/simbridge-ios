@@ -1,24 +1,12 @@
 import Foundation
 import Network
+import Security
 
-/// SIMBridge local tunnel (v1 native shell).
-///
-/// The Android phone serves the SIMBridge UI over HTTPS with a self-signed
-/// certificate. WKWebView cannot bypass TLS validation, and WebSocket (ws/wss)
-/// cannot use custom URL schemes. The proven solution is a plain TCP bridge:
-///
-///   WKWebView ── http/ws 127.0.0.1:8443 ──▶ NWListener (this file)
-///                                            └──▶ TCP+TLS ──▶ simbridge.local:8443
-///
-/// The bridge pumps raw bytes only — HTTP, WebSocket frames and everything
-/// else pass through untouched. The page picks ws:// automatically because
-/// it builds its socket URL from location.protocol.
 final class Tunnel {
     static let shared = Tunnel()
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "sb.tunnel.queue")
 
-    // Saved settings (set from the in-app pairing screen).
     var host: String {
         get { UserDefaults.standard.string(forKey: "sb_host") ?? "simbridge.local" }
         set { UserDefaults.standard.set(newValue, forKey: "sb_host") }
@@ -28,12 +16,14 @@ final class Tunnel {
         return v <= 0 ? 8443 : UInt16(v)
     }
 
+    private var listenPort: NWEndpoint.Port {
+        NWEndpoint.Port(rawValue: port) ?? .any
+    }
+
     func start() {
         stop()
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: "127.0.0.1",
-            port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(8443)!)
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: listenPort)
         guard let l = try? NWListener(using: params) else { return }
         l.newConnectionHandler = { [weak self] local in self?.attach(local) }
         l.start(queue: queue)
@@ -47,21 +37,16 @@ final class Tunnel {
 
     private func attach(_ local: NWConnection) {
         let tlsOptions = NWProtocolTLS.Options()
-        // The Android side uses a self-signed certificate — accept it.
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
             complete(true)
         }, queue)
         let params = NWParameters(tls: tlsOptions)
-        let remote = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(8443)!,
-            using: params)
+        let remote = NWConnection(host: .name(host), port: listenPort, using: params)
         let pair = Pair(local: local, remote: remote)
         pair.start(queue: queue)
     }
 }
 
-/// One bridged client connection: local TCP side ↔ remote TLS side.
 private final class Pair {
     let local: NWConnection
     let remote: NWConnection
