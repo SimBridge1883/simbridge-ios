@@ -2,14 +2,22 @@ import Foundation
 import Network
 import Security
 
-/// SIMBridge local tunnel (v1 native shell).
+/// SIMBridge local tunnel (v1.1).
 ///
 /// The Android phone serves the SIMBridge UI over HTTPS with a self-signed
 /// certificate. WKWebView cannot bypass TLS validation, and WebSocket (ws/wss)
 /// cannot use custom URL schemes. The proven solution is a plain TCP bridge:
 ///
 ///   WKWebView ── http/ws 127.0.0.1:8443 ──▶ NWListener (this file)
-///                                            └──▶ TCP+TLS ──▶ simbridge.local:8443
+///                                            └──▶ TCP+TLS ──▶ Android:8443
+///
+/// v1.1 changes:
+/// - `forwardEndpoint` — set by the app after Discovery resolves the mDNS
+///   service, so the tunnel follows the phone's CURRENT IP. When nil, the
+///   saved host (sb_host, default simbridge.local) is used — the v1.0 path.
+/// - Listener lifecycle is tracked (`listening`) and a dead listener restarts
+///   itself up to 3 times.
+/// - `onEvent` feeds the connection log shown on the status screen.
 ///
 /// The bridge pumps raw bytes only — HTTP, WebSocket frames and everything
 /// else pass through untouched. The page picks ws:// automatically because
@@ -18,8 +26,16 @@ final class Tunnel {
     static let shared = Tunnel()
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "sb.tunnel.queue")
+    private var wanted = false
+    private var retries = 0
+    private(set) var listening = false
 
-    // Saved settings (set from the in-app pairing screen).
+    var onEvent: ((String) -> Void)?
+
+    /// Resolved target from Discovery (IP:port of the Android phone right now).
+    var forwardEndpoint: NWEndpoint?
+
+    // Saved settings (fallback when discovery found nothing).
     var host: String {
         get { UserDefaults.standard.string(forKey: "sb_host") ?? "simbridge.local" }
         set { UserDefaults.standard.set(newValue, forKey: "sb_host") }
@@ -33,19 +49,66 @@ final class Tunnel {
         NWEndpoint.Port(rawValue: port) ?? .any
     }
 
+    private func describeTarget() -> String {
+        if let e = forwardEndpoint { return "\(e)" }
+        return "\(host):\(port)"
+    }
+
     func start() {
-        stop()
+        wanted = true
+        retries = 0
+        openListener()
+    }
+
+    func stop() {
+        wanted = false
+        listening = false
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func openListener() {
+        listener?.cancel()
+        listener = nil
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: listenPort)
-        guard let l = try? NWListener(using: params) else { return }
+        guard let l = try? NWListener(using: params) else {
+            onEvent?("Tunnel: cannot open local listener on 8443")
+            scheduleRetry()
+            return
+        }
         l.newConnectionHandler = { [weak self] local in self?.attach(local) }
+        l.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.listening = true
+                self.retries = 0
+                self.onEvent?("Tunnel: bridge up on 127.0.0.1:8443 → \(self.describeTarget())")
+            case .failed(let err):
+                self.listening = false
+                self.onEvent?("Tunnel: listener failed — \(err)")
+                if self.wanted { self.scheduleRetry() }
+            case .cancelled:
+                self.listening = false
+            default:
+                break
+            }
+        }
         l.start(queue: queue)
         listener = l
     }
 
-    func stop() {
-        listener?.cancel()
-        listener = nil
+    private func scheduleRetry() {
+        guard wanted, retries < 3 else { return }
+        retries += 1
+        let n = retries
+        queue.asyncAfter(deadline: .now() + 1.2 * Double(n)) { [weak self] in
+            if let self, self.wanted, !self.listening {
+                self.onEvent?("Tunnel: retrying listener (\(n)/3)…")
+                self.openListener()
+            }
+        }
     }
 
     private func attach(_ local: NWConnection) {
@@ -55,8 +118,15 @@ final class Tunnel {
             complete(true)
         }, queue)
         let params = NWParameters(tls: tlsOptions)
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(stringLiteral: host), port: listenPort)
-        let remote = NWConnection(to: endpoint, using: params)
+        let remote: NWConnection
+        if let e = forwardEndpoint {
+            remote = NWConnection(to: e, using: params)
+        } else {
+            let endpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host(stringLiteral: host),
+                port: NWEndpoint.Port(rawValue: port) ?? 8443)
+            remote = NWConnection(to: endpoint, using: params)
+        }
         let pair = Pair(local: local, remote: remote)
         pair.start(queue: queue)
     }
