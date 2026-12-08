@@ -55,6 +55,7 @@ enum SBState {
 /// - Background audio keepalive keeps the process alive for hours — how the
 ///   iPhone hears incoming calls without APNs.
 /// - CallKit bridge (CallCenter.swift) shows the real native call card.
+@main
 final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     var window: UIWindow?
     static weak var shared: AppDelegate?
