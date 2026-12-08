@@ -1,0 +1,54 @@
+# Codemagic build for SIMBridge iOS (unsigned IPA, $0 personal plan).
+# Free plan: 500 macOS M2 minutes/month, no card needed.
+# Put this file at the REPO ROOT (next to project.yml) as codemagic.yaml.
+# Then in codemagic.io: Add application → GitHub repo → select this workflow → Start build.
+workflows:
+  ios-unsigned-build:
+    name: iOS unsigned build
+    max_build_duration: 30
+    environment:
+      # 500 free minutes apply to the M2 instance only — pin it.
+      macos_instance:
+        type: mac_mini_m2
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Convert ringtone to .caf (CallKit)
+        script: afconvert -f caff -d LEI16 Resources/ringtone.wav Resources/ringtone.caf
+      - name: Build unsigned IPA (device)
+        script: |
+          set -o pipefail
+          xcodebuild -project SIMBridge.xcodeproj -scheme SIMBridge -sdk iphoneos \
+            -configuration Release -archivePath build/SIMBridge.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CLEAN=NO 2>&1 | tee /tmp/xc.log || true
+          echo "===== ERRORS ====="
+          ERRS=$(grep -E "error:" /tmp/xc.log | head -8 || true)
+          echo "$ERRS"
+          APP_PATH="$(find build/SIMBridge.xcarchive -type d -name '*.app' 2>/dev/null | head -1 || true)"
+          echo "APP_PATH=$APP_PATH"
+          if [ -z "$APP_PATH" ]; then
+            echo "===== APP MISSING — LOG TAIL ====="
+            tail -25 /tmp/xc.log
+            exit 1
+          fi
+      - name: Package IPA
+        script: |
+          APP_PATH="$(find build/SIMBridge.xcarchive -type d -name '*.app' 2>/dev/null | head -1 || true)"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry SIMBridge-iOS-unsigned.ipa Payload
+          ls -la SIMBridge-iOS-unsigned.ipa
+    artifacts:
+      - SIMBridge-iOS-unsigned.ipa
+    publishing:
+      # Nothing to publish anywhere — the IPA is downloaded from the build page.
+      email:
+        recipients:
+          - simbridge1883@gmail.com
+        notify:
+          success: true
+          failure: true
