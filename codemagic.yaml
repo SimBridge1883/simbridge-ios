@@ -25,7 +25,7 @@ workflows:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             CLEAN=NO 2>&1 | tee /tmp/xc.log || true
           echo "===== ERRORS ====="
-          ERRS=$(grep -E "error:" /tmp/xc.log | head -8 || true)
+          ERRS=$(grep -E "error:|Undefined symbols for architecture|clang: error: linker" /tmp/xc.log | head -12 || true)
           echo "$ERRS"
           APP_PATH="$(find build/SIMBridge.xcarchive -type d -name '*.app' 2>/dev/null | head -1 || true)"
           echo "APP_PATH=$APP_PATH"
