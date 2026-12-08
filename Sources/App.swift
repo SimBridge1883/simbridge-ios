@@ -78,7 +78,36 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
             self?.runJS("if (typeof decline === 'function') { decline(); }")
         }
 
-        let w = UIWindow(frame: UIScreen.main.bounds)
+        startKeepalive()
+
+        NotificationCenter.default.addObserver(forName: Notification.Name("sb.settings"), object: nil, queue: .main) { [weak self] _ in
+            self?.openMenu()
+        }
+        // "Always opens connected": if the app comes back to the foreground
+        // while the last pipeline failed, try again right away.
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if case .failed = self.state { self.startPipeline() }
+        }
+
+        // Window/UI creation happens in SceneDelegate.scene(_:willConnectTo:)
+        // — iOS 27 aborts AppDelegate-only window creation (see crash log:
+        // UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption).
+        // Keepalive + observers started above so sockets/audio are ready.
+        let t = (UserDefaults.standard.string(forKey: "sb_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty {
+            setState(.welcome)
+        } else {
+            startPipeline()
+        }
+        return true
+    }
+
+    /// Called by SceneDelegate once the first UIWindowScene connects.
+    func buildUI(windowScene: UIWindowScene) {
+        if window != nil { return }   // idempotent — scene callback can repeat
+
+        let w = UIWindow(windowScene: windowScene)
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         // iOS 26 SDK removed WKWebViewConfiguration.mediaTypesRequiringUserAction —
@@ -136,25 +165,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         statusView.onRetry = { [weak self] in self?.startPipeline() }
         statusView.onForget = { [weak self] in self?.forgetFlow() }
 
-        startKeepalive()
-
-        NotificationCenter.default.addObserver(forName: Notification.Name("sb.settings"), object: nil, queue: .main) { [weak self] _ in
-            self?.openMenu()
-        }
-        // "Always opens connected": if the app comes back to the foreground
-        // while the last pipeline failed, try again right away.
-        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            if case .failed = self.state { self.startPipeline() }
-        }
-
+        // Token may have been checked before the window existed — the state
+        // machine renders into statusView as soon as it is attached.
         let t = (UserDefaults.standard.string(forKey: "sb_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty {
             setState(.welcome)
         } else {
             startPipeline()
         }
-        return true
     }
 
     // MARK: - Connection pipeline: discover → connect → load → ready
@@ -601,6 +619,21 @@ final class RootViewController: UIViewController {
         if motion == .motionShake {
             NotificationCenter.default.post(name: Notification.Name("sb.settings"), object: nil)
         }
+    }
+}
+
+/// Scene lifecycle delegate (iOS 13+). iOS 27 aborts apps that create their
+/// window purely in application(_:didFinishLaunchingWithOptions:) — the scene
+/// must own window creation. AppDelegate builds the UI exactly once, from
+/// here, when the first (and only) scene connects.
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    private static var built = false
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        guard let ws = scene as? UIWindowScene, !Self.built else { return }
+        Self.built = true
+        AppDelegate.shared?.buildUI(windowScene: ws)
     }
 }
 
