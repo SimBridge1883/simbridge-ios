@@ -93,14 +93,22 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         // Window/UI creation happens in SceneDelegate.scene(_:willConnectTo:)
         // — iOS 27 aborts AppDelegate-only window creation (see crash log:
         // UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption).
-        // Keepalive + observers started above so sockets/audio are ready.
-        let t = (UserDefaults.standard.string(forKey: "sb_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty {
-            setState(.welcome)
-        } else {
-            startPipeline()
-        }
+        // Keepalive + observers started above so sockets/audio are ready;
+        // the pipeline starts exactly once, from buildUI().
         return true
+    }
+
+    /// Scene configuration, supplied programmatically. iOS prefers this over
+    /// the Info.plist name lookup: plist stores the class as a plain string
+    /// and NSClassFromString("SceneDelegate") returns nil for Swift classes
+    /// (their runtime name is mangled) → scene delegate never loads → no
+    /// window → black screen. Passing the class directly cannot miss.
+    func application(_ application: UIApplication,
+                     configurationForConnectingSceneSession connectingSceneSession: UISceneSession,
+                     options: UISceneConnectionOptions) -> UISceneConfiguration {
+        let cfg = UISceneConfiguration(name: "Default", sessionRole: connectingSceneSession.role)
+        cfg.delegateClass = SceneDelegate.self
+        return cfg
     }
 
     /// Called by SceneDelegate once the first UIWindowScene connects.
