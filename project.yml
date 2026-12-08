@@ -26,6 +26,12 @@ targets:
         UIBackgroundModes:
           - audio
           - voip
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: SceneDelegate
         NSMicrophoneUsageDescription: "SIMBridge uses the microphone so your voice reaches calls on your Android phone."
         NSLocalNetworkUsageDescription: "SIMBridge connects to the SIMBridge service on your Android phone over the local network."
         NSCameraUsageDescription: "SIMBridge scans the pairing QR code shown on your Android phone."
