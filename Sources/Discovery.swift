@@ -2,33 +2,33 @@ import Foundation
 import Network
 import Security
 
-/// SIMBridge auto-discovery (v1.1 — twinimy-style "no IP ever typed").
+/// SIMBridge auto-discovery (v1.3 — endpoint-identity, twinimy-style).
 ///
-/// The Android SIMBridge app answers mDNS queries on the hotspot / Wi-Fi:
-///   simbridge._https._tcp.local  SRV/TXT → port 8443, host simbridge.local
-/// (see the Android side MDns.kt — a hand-built responder answering
-/// _services._dns-sd._udp.local meta-queries and _https/_http PTR records).
+/// Browses the Android phone's mDNS service (simbridge._https._tcp), then
+/// resolves it with a throwaway TLS probe (self-signed accepted). When the
+/// probe reaches .ready we hand the app the EXACT endpoints that just worked:
 ///
-/// This class browses _https._tcp with NWBrowser, picks the "simbridge"
-/// instance, resolves it with a throwaway TLS probe (self-signed accepted)
-/// and reports the concrete IP:port back to the app, which hands it to the
-/// Tunnel. If nothing is found before the timeout, the app falls back to the
-/// saved host (simbridge.local or a manual IP) — exactly the behaviour that
-/// already worked in v1.0.
+///  - `scoped`     : the hostPort endpoint from the probe's currentPath —
+///                   its address keeps the interface scope ("…%en0"), so the
+///                   tunnel's remote leg routes on the right interface.
+///  - `service`    : the bonjour .service endpoint itself (what the probe
+///                   dialed). Kept as a fallback dial target.
 ///
-/// NOTE: iOS 14+ requires NSBonjourServices in Info.plist for browsing to
-/// return anything — "_https._tcp" and "_http._tcp" are declared in
-/// project.yml.
+/// v1.3 rule learned from twinimy + our field logs: NEVER reconstruct the
+/// dial target from a string — reuse the endpoint identity that proved
+/// reachable. (String reconstruction dropped the scope and/or produced an
+/// unscoped IP that followed the routing table into the VPN and died.)
 final class Discovery {
     static let shared = Discovery()
     private var browser: NWBrowser?
     private var probe: NWConnection?
+    private var probeEndpoint: NWEndpoint?
     private var timeoutItem: DispatchWorkItem?
     private let queue = DispatchQueue(label: "sb.discovery.queue")
     private var resolved = false
 
     var onEvent: ((String) -> Void)?
-    var onResolved: ((String, UInt16) -> Void)?   // host (IP string), port
+    var onResolved: ((NWEndpoint, NWEndpoint, NWInterface.InterfaceType?) -> Void)?
     var onTimeout: (() -> Void)?
     var onPermissionSuspect: (() -> Void)?
 
@@ -75,14 +75,15 @@ final class Discovery {
         browser = nil
         probe?.cancel()
         probe = nil
+        probeEndpoint = nil
         timeoutItem?.cancel()
         timeoutItem = nil
     }
 
     private func resolve(_ endpoint: NWEndpoint) {
         guard !resolved else { return }
+        probeEndpoint = endpoint
         let tls = NWProtocolTLS.Options()
-        // The Android side uses a self-signed certificate — accept it (same as Tunnel).
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, _, complete in
             complete(true)
         }, queue)
@@ -94,25 +95,24 @@ final class Discovery {
             switch state {
             case .ready:
                 self.resolved = true
-                var hostStr = ""
-                var portNum: UInt16 = 8443
-                if let path = p.currentPath, case let .hostPort(h, pt) = path.remoteEndpoint {
-                    var hs = "\(h)"
-                    // NWEndpoint prints a scoped address ("10.0.0.5%en0"). The
-                    // scope suffix must be stripped — Host(stringLiteral:) would
-                    // treat the whole string as a DNS NAME and the tunnel's
-                    // remote leg would never connect.
-                    if let idx = hs.firstIndex(of: "%") { hs = String(hs[..<idx]) }
-                    hostStr = hs
-                    portNum = pt.rawValue
+                var scoped: NWEndpoint?
+                var iface: NWInterface.InterfaceType?
+                if let path = p.currentPath {
+                    if case .hostPort = path.remoteEndpoint {
+                        scoped = path.remoteEndpoint
+                    }
+                    iface = path.availableInterfaces.first?.type
                 }
+                let service = self.probeEndpoint ?? endpoint
                 p.cancel()
                 self.probe = nil
-                if hostStr.isEmpty {
-                    hostStr = "simbridge.local"
+                if let s = scoped {
+                    self.onEvent?("mDNS: resolved \(s) — endpoint captured")
+                    self.onResolved?(s, service, iface)
+                } else {
+                    self.onEvent?("mDNS: resolved via service endpoint")
+                    self.onResolved?(service, service, iface)
                 }
-                self.onEvent?("mDNS: resolved \(hostStr):\(portNum)")
-                self.onResolved?(hostStr, portNum)
             case .failed(let err):
                 self.onEvent?("mDNS: resolve failed — \(err)")
                 p.cancel()
@@ -125,8 +125,7 @@ final class Discovery {
     }
 
     /// Heuristic: iOS denies Local Network permission → sockets fail with
-    /// POSIX "Operation not permitted" (raw 1). Surfaced to the UI so the
-    /// checklist card appears.
+    /// POSIX "Operation not permitted" (raw 1).
     private func suspect(_ err: Error) {
         let s = "\(err)"
         if s.contains("POSIXErrorCode") && (s.contains("raw: 1") || s.contains("Operation not permitted")) {

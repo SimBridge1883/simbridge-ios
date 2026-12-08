@@ -204,14 +204,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
                 self.log("Local Network permission looks blocked")
             }
         }
-        d.onResolved = { [weak self] host, port in
+        d.onResolved = { [weak self] scoped, service, ifType in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard case .discovering = self.state else { return }
-                UserDefaults.standard.set(host, forKey: "sb_host")
-                Tunnel.shared.forwardEndpoint = NWEndpoint.hostPort(
-                    host: NWEndpoint.Host(stringLiteral: host),
-                    port: NWEndpoint.Port(rawValue: port) ?? 8443)
+                Tunnel.shared.forwardEndpoint = scoped
+                Tunnel.shared.forwardServiceEndpoint = service
+                Tunnel.shared.forwardInterfaceType = ifType
+                // Keep a bare-IP copy as the legacy fallback host.
+                var hs = "\(scoped)"
+                if let idx = hs.firstIndex(of: "%") { hs = String(hs[..<idx]) }
+                if hs.contains(".") {
+                    UserDefaults.standard.set(hs, forKey: "sb_host")
+                }
                 self.phaseConnect()
             }
         }

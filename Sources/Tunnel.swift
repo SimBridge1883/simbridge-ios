@@ -2,26 +2,18 @@ import Foundation
 import Network
 import Security
 
-/// SIMBridge local tunnel (v1.1).
-///
-/// The Android phone serves the SIMBridge UI over HTTPS with a self-signed
-/// certificate. WKWebView cannot bypass TLS validation, and WebSocket (ws/wss)
-/// cannot use custom URL schemes. The proven solution is a plain TCP bridge:
+/// SIMBridge local tunnel (v1.3 — endpoint-identity dialing).
 ///
 ///   WKWebView ── http/ws 127.0.0.1:8443 ──▶ NWListener (this file)
 ///                                            └──▶ TCP+TLS ──▶ Android:8443
 ///
-/// v1.1 changes:
-/// - `forwardEndpoint` — set by the app after Discovery resolves the mDNS
-///   service, so the tunnel follows the phone's CURRENT IP. When nil, the
-///   saved host (sb_host, default simbridge.local) is used — the v1.0 path.
-/// - Listener lifecycle is tracked (`listening`) and a dead listener restarts
-///   itself up to 3 times.
-/// - `onEvent` feeds the connection log shown on the status screen.
-///
-/// The bridge pumps raw bytes only — HTTP, WebSocket frames and everything
-/// else pass through untouched. The page picks ws:// automatically because
-/// it builds its socket URL from location.protocol.
+/// The remote leg dials the endpoint the mDNS probe PROVED reachable:
+///   1. scoped hostPort captured from the probe's currentPath (keeps "%en0")
+///   2. the bonjour .service endpoint itself
+///   3. saved host (simbridge.local / manual IP) — legacy fallback
+/// Candidates are tried in order per WebView connection; every step is logged.
+/// The outgoing leg is also pinned to the interface the probe used, so an
+/// active VPN (LocalDevVPN utun) cannot swallow LAN traffic.
 final class Tunnel {
     static let shared = Tunnel()
     private var listener: NWListener?
@@ -32,10 +24,13 @@ final class Tunnel {
 
     var onEvent: ((String) -> Void)?
 
-    /// Resolved target from Discovery (IP:port of the Android phone right now).
+    /// Typed endpoint captured from the successful mDNS probe (scoped).
     var forwardEndpoint: NWEndpoint?
+    /// The bonjour .service endpoint itself (what the probe dialed).
+    var forwardServiceEndpoint: NWEndpoint?
+    /// Interface type the probe used (pinned onto the remote leg).
+    var forwardInterfaceType: NWInterface.InterfaceType?
 
-    // Saved settings (fallback when discovery found nothing).
     var host: String {
         get { UserDefaults.standard.string(forKey: "sb_host") ?? "simbridge.local" }
         set { UserDefaults.standard.set(newValue, forKey: "sb_host") }
@@ -51,6 +46,7 @@ final class Tunnel {
 
     private func describeTarget() -> String {
         if let e = forwardEndpoint { return "\(e)" }
+        if let s = forwardServiceEndpoint { return "\(s)" }
         return "\(host):\(port)"
     }
 
@@ -113,63 +109,88 @@ final class Tunnel {
 
     private func attach(_ local: NWConnection) {
         let tlsOptions = NWProtocolTLS.Options()
-        // The Android side uses a self-signed certificate — accept it.
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
             complete(true)
         }, queue)
         let params = NWParameters(tls: tlsOptions)
-        let remote: NWConnection
-        if let e = forwardEndpoint {
-            remote = NWConnection(to: e, using: params)
-        } else {
-            let endpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(stringLiteral: host),
-                port: NWEndpoint.Port(rawValue: port) ?? 8443)
-            remote = NWConnection(to: endpoint, using: params)
+        if let t = forwardInterfaceType {
+            params.requiredInterfaceType = t
         }
-        let pair = Pair(local: local, remote: remote, onRemoteFail: { [weak self] msg in
+
+        var candidates: [NWEndpoint] = []
+        if let e = forwardEndpoint { candidates.append(e) }
+        if let s = forwardServiceEndpoint, !candidates.contains(s) { candidates.append(s) }
+        if candidates.isEmpty {
+            candidates.append(NWEndpoint.hostPort(
+                host: NWEndpoint.Host(stringLiteral: host),
+                port: NWEndpoint.Port(rawValue: port) ?? 8443))
+        }
+
+        let pair = Pair(local: local, candidates: candidates, params: params) { [weak self] msg in
             self?.onEvent?(msg)
-        })
+        }
         pair.start(queue: queue)
     }
 }
 
-/// One bridged client connection: local TCP side ↔ remote TLS side.
+/// One bridged client connection: local TCP side ↔ remote TLS side, with
+/// sequential dial candidates (scoped endpoint → service endpoint → saved host).
 private final class Pair {
     let local: NWConnection
-    let remote: NWConnection
-    let onRemoteFail: ((String) -> Void)?
+    let params: NWParameters
+    var candidates: [NWEndpoint]
+    let onRemoteEvent: ((String) -> Void)?
     let queue = DispatchQueue(label: "sb.pair.\(UUID().uuidString)")
+    private var remote: NWConnection?
 
-    init(local: NWConnection, remote: NWConnection, onRemoteFail: ((String) -> Void)? = nil) {
+    init(local: NWConnection, candidates: [NWEndpoint], params: NWParameters, onRemoteEvent: ((String) -> Void)?) {
         self.local = local
-        self.remote = remote
-        self.onRemoteFail = onRemoteFail
+        self.candidates = candidates
+        self.params = params
+        self.onRemoteEvent = onRemoteEvent
     }
 
     func start(queue: DispatchQueue) {
-        remote.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .ready: self.pipe()
-            case .failed(let err):
-                self.onRemoteFail?("Tunnel: Android leg failed — \(err)")
-                self.local.cancel()
-            case .cancelled: self.local.cancel()
-            default: break
-            }
-        }
         local.stateUpdateHandler = { [weak self] state in
-            if case .cancelled = state { self?.remote.cancel() }
-            if case .failed = state { self?.remote.cancel() }
+            if case .cancelled = state { self?.remote?.cancel() }
+            if case .failed = state { self?.remote?.cancel() }
         }
         local.start(queue: queue)
-        remote.start(queue: queue)
+        dialNext()
+    }
+
+    private func dialNext() {
+        guard !candidates.isEmpty else {
+            onRemoteEvent?("Tunnel: Android unreachable on every known endpoint")
+            local.cancel()
+            return
+        }
+        let endpoint = candidates.removeFirst()
+        onRemoteEvent?("Tunnel: dialing \(endpoint)")
+        let r = NWConnection(to: endpoint, using: params)
+        remote = r
+        r.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.onRemoteEvent?("Tunnel: Android leg connected (TLS up)")
+                self.pipe()
+            case .failed(let err):
+                self.onRemoteEvent?("Tunnel: Android leg failed on this target — \(err)")
+                self.dialNext()
+            case .waiting(let err):
+                self.onRemoteEvent?("Tunnel: Android leg waiting (\(err)) — will try next target if it fails")
+            default:
+                break
+            }
+        }
+        r.start(queue: queue)
     }
 
     private func pipe() {
-        pump(local, into: remote)
-        pump(remote, into: local)
+        guard let r = remote else { return }
+        pump(local, into: r)
+        pump(r, into: local)
     }
 
     private func pump(_ from: NWConnection, into to: NWConnection) {
