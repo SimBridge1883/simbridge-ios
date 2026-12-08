@@ -1,15 +1,14 @@
 # Codemagic build for SIMBridge iOS (unsigned IPA, $0 personal plan).
-# Free plan: 500 macOS M2 minutes/month, no card needed.
-# Put this file at the REPO ROOT (next to project.yml) as codemagic.yaml.
-# Then in codemagic.io: Add application → GitHub repo → select this workflow → Start build.
+# 2026 schema: the machine is chosen with the TOP-LEVEL `instance_type` key.
+# (`macos_instance:` under `environment:` is rejected with
+#  "extra fields not permitted".) Free-plan macOS instance = mac_mini.
+# Keep this file at the REPO ROOT next to project.yml.
 workflows:
   ios-unsigned-build:
     name: iOS unsigned build
+    instance_type: mac_mini
     max_build_duration: 30
     environment:
-      # 500 free minutes apply to the M2 instance only — pin it.
-      macos_instance:
-        type: mac_mini_m2
       xcode: latest
     scripts:
       - name: Install XcodeGen
@@ -45,7 +44,6 @@ workflows:
     artifacts:
       - SIMBridge-iOS-unsigned.ipa
     publishing:
-      # Nothing to publish anywhere — the IPA is downloaded from the build page.
       email:
         recipients:
           - simbridge1883@gmail.com
