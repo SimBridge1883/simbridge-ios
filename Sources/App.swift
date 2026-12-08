@@ -160,8 +160,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
 
     func log(_ s: String) {
         print("[SB] \(s)")
-        ConnectionLog.shared.add(s)
-        statusView.refreshLog()
+        // Discovery/Tunnel callbacks arrive on Network.framework queues —
+        // all ConnectionLog + UI work MUST happen on the main thread.
+        DispatchQueue.main.async { [weak self] in
+            ConnectionLog.shared.add(s)
+            self?.statusView.refreshLog()
+        }
     }
 
     private func setState(_ s: SBState) {
@@ -193,25 +197,31 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         let d = Discovery.shared
         d.onEvent = { [weak self] s in self?.log(s) }
         d.onPermissionSuspect = { [weak self] in
-            guard let self else { return }
-            self.permSuspect = true
-            self.log("Local Network permission looks blocked")
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.permSuspect = true
+                self.log("Local Network permission looks blocked")
+            }
         }
         d.onResolved = { [weak self] host, port in
-            guard let self else { return }
-            guard case .discovering = self.state else { return }
-            UserDefaults.standard.set(host, forKey: "sb_host")
-            Tunnel.shared.forwardEndpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(stringLiteral: host),
-                port: NWEndpoint.Port(rawValue: port) ?? 8443)
-            self.phaseConnect()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard case .discovering = self.state else { return }
+                UserDefaults.standard.set(host, forKey: "sb_host")
+                Tunnel.shared.forwardEndpoint = NWEndpoint.hostPort(
+                    host: NWEndpoint.Host(stringLiteral: host),
+                    port: NWEndpoint.Port(rawValue: port) ?? 8443)
+                self.phaseConnect()
+            }
         }
         d.onTimeout = { [weak self] in
-            guard let self else { return }
-            guard case .discovering = self.state else { return }
-            let saved = UserDefaults.standard.string(forKey: "sb_host") ?? "simbridge.local"
-            self.log("Auto-discovery found nothing — falling back to \(saved)")
-            self.phaseConnect()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard case .discovering = self.state else { return }
+                let saved = UserDefaults.standard.string(forKey: "sb_host") ?? "simbridge.local"
+                self.log("Auto-discovery found nothing — falling back to \(saved)")
+                self.phaseConnect()
+            }
         }
         d.start()
     }
@@ -222,7 +232,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         Tunnel.shared.onEvent = { [weak self] s in self?.log(s) }
         Tunnel.shared.start()
         var waited = 0.0
-        let t = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             waited += 0.5
             if Tunnel.shared.listening {
@@ -265,7 +275,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
     /// functions exist (armRing etc.). Probes until it appears.
     private func probeReadiness() {
         var tries = 0
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] timer in
+        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             tries += 1
             if tries > 8 {
@@ -496,7 +506,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
 
     private func pollUntilActive() {
         var tries = 0
-        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] t in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] t in
             tries += 1
             if tries > 8 { t.invalidate(); return }
             self?.withPagePhase { phase in
