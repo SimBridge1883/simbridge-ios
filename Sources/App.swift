@@ -65,6 +65,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
     private let statusView = StatusView()
     private var permSuspect = false
     private var state: SBState = .welcome
+    private var reloadRetries = 0
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -248,6 +249,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
 
     private func phaseLoad() {
         setState(.loading)
+        reloadRetries = 0
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.reload() }
     }
 
@@ -524,15 +526,32 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if case .loading = state {
-            fail("Page failed to load: \(error.localizedDescription)", perm: false)
-        }
+        handleLoadFailure(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if case .loading = state {
-            fail("Page failed to load: \(error.localizedDescription)", perm: false)
+        handleLoadFailure(error)
+    }
+
+    /// -999 (NSURLErrorCancelled) is WKWebView cancelling its own provisional
+    /// navigation — treat it as benign with one quiet retry, not a failure.
+    private func handleLoadFailure(_ error: Error) {
+        guard case .loading = state else { return }
+        let ns = error as NSError
+        if ns.code == NSURLErrorCancelled {
+            if reloadRetries < 2 {
+                reloadRetries += 1
+                log("Load cancelled — retrying (\(reloadRetries)/2)…")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                    guard let self, case .loading = self.state else { return }
+                    self.reload()
+                }
+            } else {
+                fail("The page load kept getting cancelled. The Android bridge looks unhealthy — check the Android app is LIVE and try again.", perm: false)
+            }
+            return
         }
+        fail("Page failed to load: \(error.localizedDescription)", perm: false)
     }
 
     func webView(_ webView: WKWebView,

@@ -127,7 +127,9 @@ final class Tunnel {
                 port: NWEndpoint.Port(rawValue: port) ?? 8443)
             remote = NWConnection(to: endpoint, using: params)
         }
-        let pair = Pair(local: local, remote: remote)
+        let pair = Pair(local: local, remote: remote, onRemoteFail: { [weak self] msg in
+            self?.onEvent?(msg)
+        })
         pair.start(queue: queue)
     }
 }
@@ -136,11 +138,13 @@ final class Tunnel {
 private final class Pair {
     let local: NWConnection
     let remote: NWConnection
+    let onRemoteFail: ((String) -> Void)?
     let queue = DispatchQueue(label: "sb.pair.\(UUID().uuidString)")
 
-    init(local: NWConnection, remote: NWConnection) {
+    init(local: NWConnection, remote: NWConnection, onRemoteFail: ((String) -> Void)? = nil) {
         self.local = local
         self.remote = remote
+        self.onRemoteFail = onRemoteFail
     }
 
     func start(queue: DispatchQueue) {
@@ -148,7 +152,10 @@ private final class Pair {
             guard let self else { return }
             switch state {
             case .ready: self.pipe()
-            case .failed, .cancelled: self.local.cancel()
+            case .failed(let err):
+                self.onRemoteFail?("Tunnel: Android leg failed — \(err)")
+                self.local.cancel()
+            case .cancelled: self.local.cancel()
             default: break
             }
         }

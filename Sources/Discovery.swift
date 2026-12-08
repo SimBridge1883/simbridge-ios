@@ -97,7 +97,13 @@ final class Discovery {
                 var hostStr = ""
                 var portNum: UInt16 = 8443
                 if let path = p.currentPath, case let .hostPort(h, pt) = path.remoteEndpoint {
-                    hostStr = "\(h)"
+                    var hs = "\(h)"
+                    // NWEndpoint prints a scoped address ("10.0.0.5%en0"). The
+                    // scope suffix must be stripped — Host(stringLiteral:) would
+                    // treat the whole string as a DNS NAME and the tunnel's
+                    // remote leg would never connect.
+                    if let idx = hs.firstIndex(of: "%") { hs = String(hs[..<idx]) }
+                    hostStr = hs
                     portNum = pt.rawValue
                 }
                 p.cancel()
