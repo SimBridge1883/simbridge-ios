@@ -19,7 +19,7 @@ targets:
       properties:
         CFBundleDisplayName: SIMBridge
         CFBundleShortVersionString: "1.1"
-        CFBundleVersion: "2"
+        CFBundleVersion: "3"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -31,7 +31,7 @@ targets:
           UISceneConfigurations:
             UIWindowSceneSessionRoleApplication:
               - UISceneConfigurationName: Default
-                UISceneDelegateClassName: SceneDelegate
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
         NSMicrophoneUsageDescription: "SIMBridge uses the microphone so your voice reaches calls on your Android phone."
         NSLocalNetworkUsageDescription: "SIMBridge connects to the SIMBridge service on your Android phone over the local network."
         NSCameraUsageDescription: "SIMBridge scans the pairing QR code shown on your Android phone."
