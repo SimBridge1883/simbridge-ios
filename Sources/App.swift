@@ -104,8 +104,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
     /// (their runtime name is mangled) → scene delegate never loads → no
     /// window → black screen. Passing the class directly cannot miss.
     func application(_ application: UIApplication,
-                     configurationForConnectingSceneSession connectingSceneSession: UISceneSession,
-                     options: UISceneConnectionOptions) -> UISceneConfiguration {
+                     configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let cfg = UISceneConfiguration(name: "Default", sessionRole: connectingSceneSession.role)
         cfg.delegateClass = SceneDelegate.self
         return cfg
