@@ -879,14 +879,14 @@ final class QRScanner: UIViewController, AVCaptureMetadataOutputObjectsDelegate 
         let out = AVCaptureMetadataOutput()
         if session.canAddOutput(out) {
             session.addOutput(out)
-            out.setMetadataObjectsDelegate(self, DispatchQueue.main)
+            out.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
             out.metadataObjectTypes = [.qr]
         }
         session.commitConfiguration()
         let p = AVCaptureVideoPreviewLayer(session: session)
         p.videoGravity = .resizeAspectFill
         p.frame = view.bounds
-        p.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        p.autoresizingMask = [.layerWidth, .layerHeight]
         view.layer.insertSublayer(p, at: 0)
         DispatchQueue.global(qos: .userInitiated).async { self.session.startRunning() }
     }
