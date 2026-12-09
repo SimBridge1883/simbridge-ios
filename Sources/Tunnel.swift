@@ -17,6 +17,7 @@ import Security
 final class Tunnel {
     static let shared = Tunnel()
     private var listener: NWListener?
+    private var pairs: [Pair] = []
     private let queue = DispatchQueue(label: "sb.tunnel.queue")
     private var wanted = false
     private var retries = 0
@@ -126,9 +127,15 @@ final class Tunnel {
                 port: NWEndpoint.Port(rawValue: port) ?? 8443))
         }
 
-        let pair = Pair(local: local, candidates: candidates, params: params) { [weak self] msg in
-            self?.onEvent?(msg)
-        }
+        // KEEP the pair alive. NWConnection does NOT retain its owner and the
+        // handlers capture self weakly, so a stack-local Pair is deallocated
+        // the moment this function returns — the remote leg then dies without
+        // ever firing .ready/.failed and the WebView times out (field log
+        // Dec 9: "dialing…" then eternal silence). Retain here, drop on finish.
+        let pair = Pair(local: local, candidates: candidates, params: params,
+                        onEvent: { [weak self] msg in self?.onEvent?(msg) },
+                        onDone: { [weak self] p in self?.pairs.removeAll { $0 === p } })
+        pairs.append(pair)
         pair.start(queue: queue)
     }
 }
@@ -140,23 +147,35 @@ private final class Pair {
     let params: NWParameters
     var candidates: [NWEndpoint]
     let onRemoteEvent: ((String) -> Void)?
+    let onDone: ((Pair) -> Void)?
     let queue = DispatchQueue(label: "sb.pair.\(UUID().uuidString)")
     private var remote: NWConnection?
+    private var remoteReady = false
 
-    init(local: NWConnection, candidates: [NWEndpoint], params: NWParameters, onRemoteEvent: ((String) -> Void)?) {
+    init(local: NWConnection, candidates: [NWEndpoint], params: NWParameters,
+         onEvent: ((String) -> Void)?, onDone: ((Pair) -> Void)?) {
         self.local = local
         self.candidates = candidates
         self.params = params
-        self.onRemoteEvent = onRemoteEvent
+        self.onRemoteEvent = onEvent
+        self.onDone = onDone
     }
 
     func start(queue: DispatchQueue) {
         local.stateUpdateHandler = { [weak self] state in
-            if case .cancelled = state { self?.remote?.cancel() }
-            if case .failed = state { self?.remote?.cancel() }
+            guard let self else { return }
+            if case .cancelled = state { self.remote?.cancel(); self.finish() }
+            if case .failed = state { self.remote?.cancel(); self.finish() }
         }
         local.start(queue: queue)
         dialNext()
+    }
+
+    /// Break the handler cycles and let Tunnel drop us.
+    private func finish() {
+        remote?.stateUpdateHandler = nil
+        local.stateUpdateHandler = nil
+        onDone?(self)
     }
 
     private func dialNext() {
@@ -169,20 +188,34 @@ private final class Pair {
         onRemoteEvent?("Tunnel: dialing \(endpoint)")
         let r = NWConnection(to: endpoint, using: params)
         remote = r
+        remoteReady = false
         r.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .ready:
+                self.remoteReady = true
                 self.onRemoteEvent?("Tunnel: Android leg connected (TLS up)")
                 self.pipe()
             case .failed(let err):
                 self.onRemoteEvent?("Tunnel: Android leg failed on this target — \(err)")
                 self.dialNext()
+            case .cancelled:
+                if !self.remoteReady {
+                    self.onRemoteEvent?("Tunnel: Android leg timed out on this target")
+                    self.dialNext()
+                }
             case .waiting(let err):
                 self.onRemoteEvent?("Tunnel: Android leg waiting (\(err)) — will try next target if it fails")
             default:
                 break
             }
+        }
+        // Per-candidate guard: a silent/unresponsive Android must not hang the
+        // page for 60 s. If TLS is not up within 10 s, cancel → the .cancelled
+        // branch above advances to the next candidate.
+        queue.asyncAfter(deadline: .now() + 10) { [weak self, weak r] in
+            guard let self, let r else { return }
+            if self.remote === r && !self.remoteReady { r.cancel() }
         }
         r.start(queue: queue)
     }
