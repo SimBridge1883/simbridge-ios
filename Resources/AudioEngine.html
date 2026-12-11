@@ -1,36 +1,67 @@
 <!doctype html>
 <!--
-  SIMBridge AudioEngine (bundled in the iOS app) — PHASE-1 HYBRID AUDIO.
-  Invisible: it renders nothing. It is the field-proven web audio graph from
-  iphone.html (v3.87) reduced to its essentials and driven by native commands:
+  SIMBridge ControlBridge + AudioEngine (bundled in the iOS app) — v2.1.
+  FIELD LAW (Dec 11 device log): URLSessionWebSocketTask does not answer the
+  hub's protocol-level PINGs → the hub evicts the native socket every ~30 s and
+  every call.ring/dial event in a drop window is LOST (no notification, no ring,
+  multi-dial spam). The WebKit WebSocket inside this page answered those same
+  pings for HOURS in the v1.x field app. So BOTH the control socket AND the
+  audio socket are this page's single WS now:
 
-    sb.setToken(tok)  — token for its own WS leg (ws://127.0.0.1:8443 via Tunnel)
-    sb.ensure()       — idempotent connect
-    sb.start()        — {t:'audio.start'} + open mic capture (PCM16 @16 kHz up)
-    sb.stop()         — {t:'audio.stop'} + tear down capture, keep graph
-    sb.setMuted(bool) — mute = NO uplink frames leave the iPhone (real mute law)
-    sb.setSpeaker(b)  — far-side gain 2.5 (speaker) / 0.9 (normal)
+    sb.setToken(tok)  — token; opens the WS (ws://127.0.0.1:8443 via Tunnel)
+    sb.sendJson(txt)  — native → hub JSON (TEXT frame, hub law)
+    sbJson handler    — hub → native JSON (every text frame forwarded raw)
+    sbAudioReady      — 'boot' | 'capture' | 'ws-open' | 'ws-closed'
+    sb.start/stop     — audio.start / audio.stop + mic capture (PCM16 @16 kHz)
+    sb.setMuted(b)    — mute = NO uplink frames leave the iPhone
+    sb.setSpeaker(b)  — far-side gain 2.5 / 0.9
 
-  Down-link: binary WS frames = 16 kHz mono PCM16 — DC-bias removal, soft clip,
-  ~50 ms jitter buffer on the audio clock (all identical to the shipped page).
+  Heartbeats ride this socket exactly like the proven web page:
+    ping every 15 s · full sync every 45 s · reconnect in 1.5 s on close.
 -->
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body><script>
 window.sb = (function(){
   var TOKEN = '';
   var ws = null, audio = null, muted = false, speaker = false, wantUp = false;
+  var wantControl = false, pingTimer = null, syncTimer = null;
 
-  function log(msg){ try { window.webkit.messageHandlers.sbAudioReady.postMessage(msg); } catch(e){} }
+  function post(name, msg){ try { window.webkit.messageHandlers[name].postMessage(msg); } catch(e){} }
+  function log(msg){ post('sbAudioReady', msg); }
 
   function connect(){
-    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     if (!TOKEN) return;
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     try { ws = new WebSocket('ws://127.0.0.1:8443/ws?t=' + encodeURIComponent(TOKEN)); }
-    catch (e) { log('ws open failed: ' + e.message); return; }
+    catch (e) { log('ws open failed: ' + e.message); setTimeout(connect, 1500); return; }
     ws.binaryType = 'arraybuffer';
-    ws.onopen = function(){ if (wantUp) up(true); };
-    ws.onclose = function(){ if (wantUp) setTimeout(connect, 1200); };
-    ws.onmessage = function(ev){ if (ev.data instanceof ArrayBuffer && audio) audio.play(ev.data); };
+    ws.onopen = function(){
+      log('ws-open');
+      announce();
+      if (wantUp) up(true);
+      clearInterval(pingTimer);
+      pingTimer = setInterval(function(){ try { ws.send(JSON.stringify({t:'ping'})); } catch(e){} }, 15000);
+      clearInterval(syncTimer);
+      syncTimer = setInterval(function(){ try { ws.send(JSON.stringify({t:'sync'})); } catch(e){} }, 45000);
+    };
+    ws.onclose = function(){
+      log('ws-closed');
+      clearInterval(pingTimer); clearInterval(syncTimer);
+      if (wantControl) setTimeout(connect, 1500);
+    };
+    ws.onerror = function(){ try { ws.close(); } catch(e){} };
+    ws.onmessage = function(ev){
+      if (ev.data instanceof ArrayBuffer) { if (audio) audio.play(ev.data); return; }
+      post('sbJson', ev.data);           // every hub JSON frame → native parser
+    };
+  }
+
+  function announce(){
+    try {
+      ws.send(JSON.stringify({t:'sync'}));
+      ws.send(JSON.stringify({t:'contacts.list'}));
+      ws.send(JSON.stringify({t:'call.check'}));
+    } catch(e){}
   }
 
   function initAudio(){
@@ -104,9 +135,11 @@ window.sb = (function(){
   }
 
   return {
-    setToken: function(t){ if (t && t !== TOKEN) { TOKEN = t; connect(); } },
-    ensure: function(){ connect(); },
-    start: function(){ wantUp = true; connect(); if (ws && ws.readyState === 1){ try { ws.send(JSON.stringify({t:'audio.start'})); } catch(e){} } up(true); },
+    setToken: function(t){ if (t && t !== TOKEN) { TOKEN = t; if (wantControl) connect(); } },
+    ensure:   function(){ wantControl = true; connect(); },
+    hardStop: function(){ wantControl = false; wantUp = false; clearInterval(pingTimer); clearInterval(syncTimer); up(false); try { ws && ws.close(); } catch(e){} },
+    sendJson: function(txt){ try { if (ws && ws.readyState === 1) ws.send(txt); } catch(e){} },
+    start: function(){ wantUp = true; if (ws && ws.readyState === 1){ try { ws.send(JSON.stringify({t:'audio.start'})); } catch(e){} } up(true); },
     stop:  function(){ wantUp = false; if (ws && ws.readyState === 1){ try { ws.send(JSON.stringify({t:'audio.stop'})); } catch(e){} } up(false); },
     setMuted: function(m){ muted = m; },
     setSpeaker: function(sp){ speaker = sp; if (audio && audio.spk) audio.spk.gain.value = sp ? 2.5 : 0.9; }
