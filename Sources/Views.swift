@@ -17,7 +17,7 @@ struct RootView: View {
                 RecentsView()
                     .tabItem { Label("Recents", systemImage: "clock.fill") }
                 KeypadView()
-                    .tabItem { Label("Keypad", systemImage: "dialpad.fill") }
+                    .tabItem { Label("Keypad", systemImage: "dialpad") }
                 ContactsView()
                     .tabItem { Label("Contacts", systemImage: "person.2.fill") }
                 SettingsView()
@@ -657,7 +657,7 @@ struct SettingsView: View {
                         Spacer()
                     }
                     .padding(.vertical, 4)
-                    statusRow("Battery", icon: "battery.75percent",
+                    statusRow("Battery", icon: "battery.100",
                               text: bridge.status.battery >= 0
                                 ? "\(bridge.status.battery)%\(bridge.status.charging ? " · charging" : "")" : "—")
                     statusRow("Signal", icon: "antenna.radiowaves.left.and.right",
@@ -880,7 +880,7 @@ struct CallOverlayView: View {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
                             bridge.setMute(!bridge.callMuted)
                         }
-                        GridBtn(icon: "dialpad.fill", label: "keypad", active: dtmfOpen) {
+                        GridBtn(icon: "dialpad", label: "keypad", active: dtmfOpen) {
                             withAnimation(.easeInOut(duration: 0.18)) { dtmfOpen.toggle() }
                         }
                         GridBtn(icon: "speaker.wave.3.fill", label: "speaker", active: bridge.callSpeaker) {

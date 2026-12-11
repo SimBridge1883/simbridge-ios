@@ -174,10 +174,13 @@ final class Bridge: ObservableObject {
     func send(_ obj: [String: Any]) {
         guard let ws else { return }
         guard JSONSerialization.isValidJSONObject(obj),
-              let payload = try? JSONSerialization.data(withJSONObject: obj) else {
+              let payload = try? JSONSerialization.data(withJSONObject: obj),
+              let text = String(data: payload, encoding: .utf8) else {
             log.add("WS: invalid JSON dropped"); return
         }
-        ws.send(.data(payload)) { [weak self] err in
+        // HUB LAW: BridgeServer parses TEXT frames only — binary frames are the
+        // audio path. JSON must go out as .string or the hub silently drops it.
+        ws.send(.string(text)) { [weak self] err in
             if let err { self?.log.add("WS: send failed — \(err.localizedDescription)") }
         }
     }
