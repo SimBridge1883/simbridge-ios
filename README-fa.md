@@ -1,6 +1,30 @@
-# SIMBridge iOS — بیلد IPA بدون مک و بدون هزینه
+# SIMBridge iOS — اپ نیتیو مستقیم (v2.0) + بیلد IPA بدون مک و بدون هزینه
 
-این پروژه اپ بومی iOS است که همان UI فعلی SIMBridge را از اندروید لود می‌کند، ولی با سه چیز که PWA هیچ‌وقت نداشت:
+## تغییر بزرگ v2.0 — «وب‌اپ پاک شد؛ دو اپ مستقیم به هم وصل‌اند»
+
+از این نسخه **هیچ صفحه‌ی وبی در اپ آیفون نیست** (همان WKWebView تمام‌صفحه‌ی v1.x کامل حذف شد):
+
+- **تمام UI نیتیو SwiftUI است**: پیام‌ها (چت + حباب‌های iOS)، Recents، Keypad iOS، Contacts، Settings — همه به سبک اپ بومی آیفون
+- **اتصال مستقیم اپ ↔ اپ**: خودِ اپ کلاینت WebSocket است (`Bridge.swift`) — `ws://127.0.0.1:8443/ws` از روی تانل اثبات‌شده (Discovery + Tunnel دست‌نخورده ماند) به BridgeServer اندروید وصل می‌شود؛ پروتکل همان پروتکل 3.87 است (bootstrap/sms.in/call.*/contacts/OTP/DTMF/dev.ring…)
+- **CallKit حالا از رویدادهای Bridge تغذیه می‌شود** — نه از اسکریپت تزریقی داخل صفحه
+- **صدای تماس (فاز ۱ هیبرید)**: یک WKWebView نامرئی ۱×۱ پیکسل + `AudioEngine.html` داخل باندل، همان موتور صدای اثبات‌شده‌ی وب را اجرا می‌کند (PCM16@16k، jitter buffer، downsample×3). فاز ۲ بعداً AVAudioEngine خالص جایگزین می‌شود
+- **همه‌ی قابلیت‌های 3.87 داخل اپ نیتیو**: چیپ کد بانکی OTP (لمس=کپی، ۱۲۰ ثانیه)، پد DTMF داخل صفحه تماس، Ring/Buzz اندروید، چیپ‌های Mobile data/Hotspot/SIM
+- **Keepalive و صفحه‌های وضعیت اتصال (welcome/discovering/connecting/failed) عیناً همان‌های میدان-تأیید v1.x باقی‌اند**
+
+### فایل‌های Swift (برای آپلود در ریپو)
+- `Sources/App.swift` — هسته‌ی اتصال + swap به SwiftUI (بازنویسی کامل)
+- `Sources/Bridge.swift` — کلاینت WS مستقیم + کل پروتکل (جدید)
+- `Sources/Models.swift` — مدل‌های وایر (جدید)
+- `Sources/Views.swift` — همه‌ی صفحه‌های SwiftUI (جدید)
+- `Sources/AudioEngine.swift` + `Resources/AudioEngine.html` — موتور صدای فاز ۱ (جدید)
+- `Sources/CallCenter.swift` — CallKit بریج‌محور (بازنویسی)
+- `Sources/Discovery.swift`, `Sources/Tunnel.swift` — **بدون تغییر** (میدان-تأیید)
+
+---
+
+## مطالب زیر عیناً از v1.x معتبر است
+
+این پروژه اپ بومی iOS است که SIMBridge را روی آیفون می‌آورد، با سه چیز که PWA هیچ‌وقت نداشت:
 
 - **CallKit**: زنگ واقعی iOS با صفحه‌ی تماس بومی، حتی روی لاک‌اسکرین، دکمه‌های Answer/Decline بومی، رینگ‌تون دوتُنی کلاسیک روی **ولوم رینگ** (نه media)
 - **Keepalive با background audio**: سوکت به اندروید ساعت‌ها زنده می‌ماند بدون APNs و بدون سرور اپل — پوش وب لازم نیست
@@ -80,3 +104,15 @@ UI تک‌منبع می‌ماند: هر تغییری در `iphone.html` اند�
 - Answer از لاک‌اسکرین → صدای تماس از مسیر وب (WebAudio داخل صفحه) جاری می‌شود؛ اگر CallKit جلسه‌ی صوتی را قاپید و صدا قطع شد، این همان باگ نسخه‌ی ۲ است که با tune کردن AudioSession حلش می‌کنیم — گزارش میدانی بده
 - Wake از kill کامل اپ ممکن نیست (بدون APNs) — PWA فعلی با پوش وبش به‌عنوان پشتیبان سر جایش می‌ماند
 - زنگ CallKit فقط وقتی صفحه زنده است و `armRing` اجرا می‌شود
+
+## نسخه ۱.۱ — مدل کانکشن به سبک twinimy
+
+- **اسکن QR با دوربین (یک‌بار برای همیشه):** از منوی ⚙ یا صفحه‌ی خوش‌آمد → Scan QR code → کدی که اپ اندروید نشان می‌دهد را بگیر. تایپ دستی همچنان به‌عنوان راه دوم هست.
+- **کشف خودکار (mDNS):** اپ در هر باز شدن سرویس `simbridge._https._tcp` را روی شبکه پیدا می‌کند و به IP فعلی اندروید وصل می‌شود — دیگر مهم نیست IP گوشی عوض شده باشد. اگر mDNS جواب نداد، خودکار به `simbridge.local` یا IP ذخیره‌شده برمی‌گردد.
+- **دیگر هیچ‌وقت صفحه‌ی سیاه نداریم:** هر حالت یک صفحه‌ی واقعی دارد — Looking for the Android phone… / Connecting… / Loading… / Can't reach the Android phone (با دلیل دقیق خطا + دکمه‌های Try again / Scan QR / Enter token).
+- **دکمه‌ی ⚙ همیشه شناور:** بالای همه‌ی صفحه‌ها (حتی روی خطا) + تکان دادن گوشی هم کار می‌کند. منو: Scan QR / Connection settings / Connection log / Forget this phone.
+- **Connection log:** همه‌ی قدم‌های اتصال با ساعت و دلیل هر شکست — قابل اشتراک‌گذاری (برای گزارش میدانی عالی است).
+- **راهنمای مجوز Local Network:** اگر iOS اپ را از شبکه‌ی محلی محروم کرده باشد، کارت راهنما با مسیر دقیق Settings نشان داده می‌شود.
+- **Forget:** پاک کردن توکن/جفت‌سازی مثل twinimy → برگشت به صفحه‌ی خوش‌آمد.
+
+فایل‌های تغییرکرده: `Sources/App.swift`، `Sources/Tunnel.swift`، `Sources/Discovery.swift` (جدید)، `project.yml` (مجوز دوربین + NSBonjourServices + نسخه).
