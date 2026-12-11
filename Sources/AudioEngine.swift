@@ -60,7 +60,7 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
             log.add("AUDIO: no root view yet — control bridge deferred")
             return
         }
-        let wv = WKWebView(frame: root.view.bounds, configuration: cfg)
+        let wv = WKWebView(frame: root.bounds, configuration: cfg)
         wv.navigationDelegate = self
         wv.scrollView.isScrollEnabled = false
         wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
