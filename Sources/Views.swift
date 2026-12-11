@@ -17,7 +17,7 @@ struct RootView: View {
                 RecentsView()
                     .tabItem { Label("Recents", systemImage: "clock.fill") }
                 KeypadView()
-                    .tabItem { Label("Keypad", systemImage: "keypad") }
+                    .tabItem { Label("Keypad", systemImage: "circle.grid.3x3.fill") }
                 ContactsView()
                     .tabItem { Label("Contacts", systemImage: "person.2.fill") }
                 SettingsView()
@@ -862,7 +862,13 @@ struct CallOverlayView: View {
                     Spacer()
                 }
 
-                if bridge.call.isRinging {
+                if bridge.call.isDialing {
+                    // outgoing — one red cancel; the offhook event flips to active
+                    CircleButton(icon: "phone.down.fill", color: .red, size: 76) {
+                        bridge.endCall()
+                    }
+                    .padding(.bottom, 60)
+                } else if bridge.call.isRinging {
                     // incoming — classic iOS answer/decline pair
                     HStack(spacing: 84) {
                         CircleButton(icon: "phone.down.fill", color: .red, size: 76) {
@@ -880,7 +886,7 @@ struct CallOverlayView: View {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
                             bridge.setMute(!bridge.callMuted)
                         }
-                        GridBtn(icon: "keypad", label: "keypad", active: dtmfOpen) {
+                        GridBtn(icon: "circle.grid.3x3.fill", label: "keypad", active: dtmfOpen) {
                             withAnimation(.easeInOut(duration: 0.18)) { dtmfOpen.toggle() }
                         }
                         GridBtn(icon: "speaker.wave.3.fill", label: "speaker", active: bridge.callSpeaker) {
@@ -899,6 +905,7 @@ struct CallOverlayView: View {
 
     private func whoName() -> String {
         switch bridge.call {
+        case .dialing(let n, let nm): return nm ?? (n.isEmpty ? "Unknown" : n)
         case .ringing(let n, let nm): return nm ?? (n.isEmpty ? "Unknown" : n)
         case .active(let n, let nm, _): return nm ?? (n.isEmpty ? "Unknown" : n)
         case .idle: return ""
@@ -907,6 +914,7 @@ struct CallOverlayView: View {
 
     private func whoLabel() -> String {
         switch bridge.call {
+        case .dialing: return "CALLING · VIA ANDROID SIM"
         case .ringing: return "INCOMING CALL · VIA ANDROID SIM"
         case .active: return "CONNECTED · VIA ANDROID SIM"
         case .idle: return ""
@@ -915,6 +923,7 @@ struct CallOverlayView: View {
 
     private func whoSub() -> String {
         switch bridge.call {
+        case .dialing(let n, _): return n.isEmpty ? "" : n
         case .ringing(let n, _): return n.isEmpty ? "" : n
         case .active(let n, _, let t):
             let mm = String(format: "%02d", t / 60)

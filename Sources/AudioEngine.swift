@@ -3,32 +3,35 @@ import WebKit
 import UIKit
 import AVFoundation
 
-/// PHASE-1 HYBRID AUDIO (v2.0, user-decided "hybrid first — safest"):
-/// every visible screen is native SwiftUI, but the CALL AUDIO still runs the
-/// field-proven web engine — a 1×1 invisible WKWebView loading the BUNDLED
-/// AudioEngine.html (no web server involved; it opens its own WS leg through
-/// the same Tunnel). Phase 2 replaces this with a pure AVAudioEngine graph.
+/// ControlBridge + AudioEngine (v2.1) — ONE hidden WKWebView owns ONE WebKit
+/// WebSocket that carries BOTH the control JSON and the call audio.
 ///
-///   Native UI ──▶ Bridge WS (text JSON)          ──▶ Tunnel ──▶ Android
-///   AudioEngine (hidden WKWebView) ──▶ its own WS (binary PCM16 @16 kHz) ──▶ Tunnel ──▶ Android
-///
-/// The engine is dumb on purpose: native commands drive it (prime / start /
-/// stop / mute / speaker); it plays far-side frames and uploads mic frames.
+/// FIELD LAW (Dec 11 device log): URLSessionWebSocketTask does not answer the
+/// hub's protocol-level PINGs → the hub evicts the native socket every ~30 s
+/// and every call.ring/dial event inside a drop window is lost (no CallKit
+/// notification, no ring, dial spam). The WebKit socket answered the same
+/// pings for HOURS in the v1.x field app — so it is the transport again,
+/// with Bridge.swift as the pure state machine on top of it.
 final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     static let shared = AudioEngine()
 
     private var webView: WKWebView?
-    private var ready = false          // html loaded + engine object exists
-    private var active = false         // a call is live
+    private var pageReady = false
+    private var pendingJSON: [[String: Any]] = []   // flushed once the page is up
     let log = ConnectionLog.shared
 
-    /// Create + warm the WebView at RING time so accept-to-hear stays short
-    /// (same pre-warm law as the web UI's initAudio at ring).
-    func prime() {
-        DispatchQueue.main.async { [weak self] in self?._prime() }
+    // MARK: - lifecycle
+
+    /// Create (once) + connect the control socket. Idempotent; safe to call
+    /// from pipeline-ready and from answer paths.
+    func ensureControl() {
+        DispatchQueue.main.async { [weak self] in self?._ensure() }
     }
 
-    private func _prime() {
+    /// Back-compat alias — priming IS ensuring now.
+    func prime() { ensureControl() }
+
+    private func _ensure() {
         if webView != nil {
             runJS("if (window.sb) sb.ensure();")
             return
@@ -40,6 +43,7 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         cfg.defaultWebpagePreferences = prefs
         cfg.websiteDataStore = .nonPersistent()
         cfg.userContentController.add(self, name: "sbAudioReady")
+        cfg.userContentController.add(self, name: "sbJson")
 
         guard let htmlURL = Bundle.main.url(forResource: "AudioEngine", withExtension: "html") else {
             log.add("AUDIO: AudioEngine.html missing from the bundle!")
@@ -50,35 +54,65 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         wv.isOpaque = false
         wv.scrollView.isScrollEnabled = false
         wv.backgroundColor = .clear
-        // Keep it INSIDE the hierarchy (a detached WebView can be fully
-        // suspended by iOS) but invisible and untouchable.
         wv.isUserInteractionEnabled = false
         wv.alpha = 0.01
+        // Keep it INSIDE the hierarchy (a detached WebView can be suspended by
+        // iOS) but invisible and untouchable.
         if let root = AppDelegate.shared?.window?.rootViewController?.view {
             root.addSubview(wv)
         }
         webView = wv
         wv.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
-        log.add("AUDIO: engine priming (hidden WebView)")
+        log.add("AUDIO: control bridge loading (hidden WebView)")
+    }
+
+    /// Full teardown (Forget phone / pipeline restart).
+    func shutdown() {
+        runJS("if (window.sb) sb.hardStop();")
+        pendingJSON.removeAll()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        runJS("if (window.sb) sb.setToken('\(Bridge.shared.token)');")
-        ready = true
-        log.add("AUDIO: engine loaded")
-        if active { start() }
+        pageReady = true
+        runJS("if (window.sb) sb.setToken('\(Bridge.shared.token)'); if (window.sb) sb.ensure();")
+        log.add("AUDIO: control bridge loaded")
+        if !pendingJSON.isEmpty {
+            let batch = pendingJSON
+            pendingJSON.removeAll()
+            for obj in batch { _sendJSON(obj) }
+        }
     }
 
-    // MARK: - native commands → JS
+    // MARK: - native → page
+
+    /// Queue-then-send: commands issued before the page finished loading are
+    /// flushed in order at didFinish (nothing is lost during the ~0.3 s boot).
+    func sendJSON(_ obj: [String: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.pageReady { self._sendJSON(obj) }
+            else { self.pendingJSON.append(obj) }
+        }
+    }
+
+    private func _sendJSON(_ obj: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj),
+              let text = String(data: data, encoding: .utf8),
+              let lit = String(data: try! JSONSerialization.data(withJSONObject: [text]), encoding: .utf8)
+        else { log.add("AUDIO: invalid JSON dropped"); return }
+        // lit is a JS array literal ["<json text>"] — safe string injection.
+        runJS("if (window.sb) sb.sendJson(\(lit)[0]);")
+    }
+
+    // MARK: - call-audio controls (unchanged phase-1 hybrid contract)
 
     func start() {
-        active = true
-        _prime()
+        _ensure()
         runJS("if (window.sb) sb.setToken('\(Bridge.shared.token)'); if (window.sb) sb.start();")
     }
 
     func stop() {
-        active = false
         runJS("if (window.sb) sb.stop();")
     }
 
@@ -87,14 +121,12 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     }
 
     func setSpeaker(_ on: Bool) {
-        // Far-side gain boost inside the engine (the web UI's speaker toggle),
-        // plus a best-effort output-route override for the WebAudio session.
         runJS("if (window.sb) sb.setSpeaker(\(on ? "true" : "false"));")
         let session = AVAudioSession.sharedInstance()
         try? session.overrideOutputAudioPort(on ? .speaker : .none)
     }
 
-    // MARK: - JS plumbing
+    // MARK: - page → native
 
     private func runJS(_ js: String) {
         DispatchQueue.main.async { [weak self] in
@@ -104,14 +136,27 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let body = (message.body as? String) ?? ""
-        if message.name == "sbAudioReady" {
-            if body.contains("capture") { log.add("AUDIO: mic capture live") }
-            else { ready = true; log.add("AUDIO: engine announced ready") }
+        switch message.name {
+        case "sbJson":
+            Bridge.shared.ingest(body)                 // hub JSON → state machine
+        case "sbAudioReady":
+            switch body {
+            case "ws-open":
+                log.add("WS: WebKit leg open (control + audio)")
+                Bridge.shared.transportUp()
+            case "ws-closed":
+                log.add("WS: WebKit leg closed — reconnecting in the page")
+                Bridge.shared.transportDown()
+            case "capture":
+                log.add("AUDIO: mic capture live")
+            default:
+                break
+            }
+        default:
+            break
         }
     }
 
-    /// Mic permission for the hidden engine is granted without a prompt wall —
-    /// identical to the v1.4 page flow (the system prompt fires once).
     func webView(_ webView: WKWebView,
                  requestMediaCapturePermissionFor initiatedByFrame: WKFrameInfo,
                  type: WKMediaCaptureType,

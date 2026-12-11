@@ -1,15 +1,13 @@
 import Foundation
 import Combine
 
-/// SIMBridge DIRECT client (v2.0) — the app itself is the WebSocket client now.
+/// SIMBridge state machine (v2.1) — pure parser/store over the WebKit control
+/// leg (AudioEngine.swift). FIELD LAW: no URLSessionWebSocketTask anymore —
+/// it never answered the hub's pings and died every ~30 s, losing call.ring
+/// events (no notification, no ring) and producing dial spam. The hidden
+/// WebView's socket is the proven transport; Bridge only ingests/commands.
 ///
-///   SwiftUI ──▶ Bridge (URLSessionWebSocketTask)
-///                  └── ws://127.0.0.1:8443/ws?t=TOKEN ──▶ Tunnel ──▶ Android
-///
-/// The Tunnel (field-proven endpoint-identity dialing) stays exactly as it was;
-/// the only change is WHO consumes it: the full-screen web page is gone, this
-/// native client + the hidden AudioEngine page (phase-1 hybrid audio) share it.
-/// Both open their own leg — the Android hub supports N clients (Hub.sockets).
+///   SwiftUI ──▶ Bridge ──▶ AudioEngine (WebKit WS) ──▶ Tunnel ──▶ Android
 final class Bridge: ObservableObject {
     static let shared = Bridge()
 
@@ -28,16 +26,9 @@ final class Bridge: ObservableObject {
     @Published var callSeconds = 0
     @Published var viewedAddress: String = ""
 
-    // MARK: transport state
-    private var ws: URLSessionWebSocketTask?
-    private var session: URLSession?
-    private var heartbeatTimer: Timer?
-    private var refreshTimer: Timer?
-    private var tickTimer: Timer?
-    private var wanted = false
-    private var retries = 0
     private var sawBootstrap = false
     private var lastRing: String?
+    private var tickTimer: Timer?
     let log = ConnectionLog.shared
 
     private init() {
@@ -57,139 +48,62 @@ final class Bridge: ObservableObject {
     // MARK: - lifecycle
 
     func start() {
-        guard !wanted else { return }
-        wanted = true
         sawBootstrap = false
-        retries = 0
-        connect()
+        AudioEngine.shared.ensureControl()
     }
 
     func stop() {
-        wanted = false
-        heartbeatTimer?.invalidate(); heartbeatTimer = nil
-        refreshTimer?.invalidate(); refreshTimer = nil
-        ws?.cancel(with: .goingAway, reason: nil); ws = nil
-        session?.invalidateAndCancel(); session = nil
-        DispatchQueue.main.async { self.linked = false }
-    }
-
-    private func connect() {
-        guard wanted else { return }
-        let t = token
-        guard !t.isEmpty,
-              let url = URL(string: "ws://127.0.0.1:8443/ws?t=\(t)")
-        else {
-            log.add("WS: token missing or not URL-safe — rescan the QR")
-            DispatchQueue.main.async { self.linked = false }
-            return
+        sawBootstrap = false
+        DispatchQueue.main.async {
+            self.linked = false
+            self.call = .idle
+            self.threads = []
+            self.recents = []
+            self.contacts = []
         }
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 12
-        cfg.timeoutIntervalForResource = 300
-        let s = URLSession(configuration: cfg)
-        session = s
-        let task = s.webSocketTask(with: url)
-        ws = task
-        log.add("WS: dialing the Android phone (direct native client)…")
-        task.resume()
-        receiveLoop(task)
-        announce()
+        AudioEngine.shared.shutdown()
     }
 
-    /// No open-callback exists on URLSessionWebSocketTask — announce a few
-    /// times instead (send() before the handshake is a harmless no-op error).
-    /// FIELD LAW: probes must never tear the socket down; the churn killed
-    /// call.ring events on the device. The ONLY reconnect trigger is the
-    /// receiveLoop error (a real death always surfaces there).
-    private var announceCount = 0
-    private func announce() {
-        announceCount = 0
-        announceStep()
+    // MARK: - transport up/down (reported by the WebKit page)
+
+    func transportUp() {
+        // The page announces itself (sync/contacts/call.check) on open; the
+        // bootstrap frame flips `linked`.
     }
 
-    private func announceStep() {
-        guard wanted else { return }
-        announceCount += 1
-        log.add("WS: announcing to the hub (attempt \(announceCount))")
-        send(["t": "sync"])
-        send(["t": "contacts.list"])
-        send(["t": "call.check"])
-        retries = 0
-        startHeartbeat()
-        if announceCount < 3 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.announceStep()
-            }
-        }
+    func transportDown() {
+        linked = false
     }
 
-    /// JSON heartbeat every 15 s — EXACTLY what the field-proven web page sent
-    /// ({t:'ping'}). Re-sync every 45 s keeps the battery/data/hotspot chips
-    /// fresh. Both ride the same socket the page survived hours on.
-    private func startHeartbeat() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
-            guard let self, self.linked else { return }
-            self.send(["t": "ping"])
-        }
-        refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
-            guard let self, self.linked else { return }
-            self.send(["t": "sync"])
-        }
-    }
-
-    private func scheduleReconnect(_ why: String) {
-        guard wanted else { return }
-        heartbeatTimer?.invalidate(); heartbeatTimer = nil
-        refreshTimer?.invalidate(); refreshTimer = nil
-        ws?.cancel(with: .goingAway, reason: nil); ws = nil
-        retries += 1
-        let delay = min(8.0, pow(2.0, Double(min(retries, 3))))   // 2/4/8 s — brief flaps
-        log.add("WS: retry \(retries) in \(Int(delay)) s — \(why)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.connect()
-        }
-    }
-
-    // MARK: - receive
-
-    private func receiveLoop(_ task: URLSessionWebSocketTask) {
-        task.receive { [weak self, weak task] result in
-            guard let self, self.wanted else { return }
-            switch result {
-            case .success(let msg):
-                switch msg {
-                case .string(let text): self.handle(text)
-                case .data(let data): break   // audio frames belong to AudioEngine
-                @unknown default: break
-                }
-                if let tsk = task, self.ws === tsk { self.receiveLoop(tsk) }
-            case .failure(let err):
-                self.scheduleReconnect(err.localizedDescription)
-            }
-        }
-    }
-
-    // MARK: - send
+    // MARK: - send (out through the WebKit leg)
 
     func send(_ obj: [String: Any]) {
-        guard let ws else { return }
-        guard JSONSerialization.isValidJSONObject(obj),
-              let payload = try? JSONSerialization.data(withJSONObject: obj),
-              let text = String(data: payload, encoding: .utf8) else {
-            log.add("WS: invalid JSON dropped"); return
-        }
-        // HUB LAW: BridgeServer parses TEXT frames only — binary frames are the
-        // audio path. JSON must go out as .string or the hub silently drops it.
-        ws.send(.string(text)) { [weak self] err in
-            if let err { self?.log.add("WS: send failed — \(err.localizedDescription)") }
-        }
+        AudioEngine.shared.sendJSON(obj)
+    }
+
+    // MARK: - ingest (hub JSON → state)
+
+    /// Fed from the page's sbJson handler (main thread).
+    func ingest(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let d = try? JSONSerialization.jsonObject(with: data),
+              let d = d as? [String: Any] else { return }
+        let t = jstr(d, "t")
+        apply(t, d)
     }
 
     // MARK: - command helpers (protocol 1:1 with BridgeServer.handleCommand)
 
-    func dial(_ number: String)        { send(["t": "dial", "number": number]) }
+    func dial(_ number: String) {
+        // DIAL-SPAM LAW (field log: 8× "Dialing" in 5 s): one live call at a
+        // time, and a dialing phase gives instant UI feedback so the user
+        // never taps twice.
+        if call.isLive { toast = "Already in a call"; return }
+        let num = number.trimmingCharacters(in: .whitespaces)
+        guard !num.isEmpty else { return }
+        call = .dialing(number: num, name: resolveName(num))
+        send(["t": "dial", "number": num])
+    }
     func sendSMS(_ to: String, _ body: String) { send(["t": "sms.send", "to": to, "body": body]) }
     func answer() {
         AudioEngine.shared.start()
@@ -210,14 +124,6 @@ final class Bridge: ObservableObject {
     }
 
     // MARK: - inbound parsing
-
-    private func handle(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let d = try? JSONSerialization.jsonObject(with: data),
-              let d = d as? [String: Any] else { return }
-        let t = jstr(d, "t")
-        DispatchQueue.main.async { [weak self] in self?.apply(t, d) }
-    }
 
     private func apply(_ t: String, _ d: [String: Any]) {
         switch t {
@@ -273,7 +179,6 @@ final class Bridge: ObservableObject {
                 }
             }
             recents = rc.sorted { $0.date > $1.date }
-            adoptCallFromHub()
         case "contacts":
             var out: [SBContact] = []
             if let list = d["list"] as? [[String: Any]] {
@@ -292,7 +197,7 @@ final class Bridge: ObservableObject {
                 let id = "\(from)-\(date)-\(threads[i].messages.count)"
                 threads[i].messages.append(SBMessage(id: id, dir: "in", body: body, date: date))
                 threads[i].date = date
-                if viewedAddress != from { threads[i].unread += 1 }
+                if viewedAddress != from && normalized(viewedAddress) != normalized(from) { threads[i].unread += 1 }
                 threads.sort { $0.date > $1.date }
             } else {
                 let th = SBThread(address: from, name: "", date: date,
@@ -324,9 +229,11 @@ final class Bridge: ObservableObject {
             case "offhook":
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 call = .active(number: num, name: resolveName(num), t: 0)
+                callSeconds = 0
                 CallCenter.shared.bridgeConnected()
                 AudioEngine.shared.start()
             case "idle":
+                if case .dialing = call { toast = "Call failed — no answer" }
                 call = .idle
                 callSeconds = 0
                 CallCenter.shared.bridgeEnded()
@@ -339,9 +246,6 @@ final class Bridge: ObservableObject {
             call = .active(number: n, name: resolveName(n), t: 0)
             CallCenter.shared.bridgeConnected()
             AudioEngine.shared.start()
-        case "call.check":
-            // reply to our call.check — same shape as call.state
-            apply("call.state", d)
         case "hd.state":
             hdLive = d["on"] as? Bool ?? false
         case "dtmf.ack":
@@ -355,7 +259,7 @@ final class Bridge: ObservableObject {
         case "log":
             log.add("HUB: \(jstr(d, "msg"))")
         case "pong":
-            linked = linked || sawBootstrap
+            break   // heartbeat ack — liveness is the open socket itself
         default: break
         }
     }
@@ -370,10 +274,6 @@ final class Bridge: ObservableObject {
         if let th = threads.first(where: { normalized($0.address) == normalized(num) }), !th.name.isEmpty { return th.name }
         return nil
     }
-
-    /// The hub replays call.ring / call.restore right after bootstrap when a
-    /// call is live — nothing to do here; those frames handle it.
-    private func adoptCallFromHub() { }
 
     func normalized(_ num: String) -> String {
         String(num.filter { $0.isNumber }.suffix(9))

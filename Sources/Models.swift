@@ -71,10 +71,15 @@ struct OTPInfo: Identifiable, Equatable {
 /// Live call machine — mirrors Hub.callState ("idle" | "ringing" | "offhook").
 enum CallPhase: Equatable {
     case idle
+    case dialing(number: String, name: String?)
     case ringing(number: String, name: String?)
     case active(number: String, name: String?, t: Int)
 
     var isLive: Bool { self != .idle }
+    var isDialing: Bool {
+        if case .dialing = self { return true }
+        return false
+    }
     /// Boolean predicates — used instead of `if case` pattern conditions inside
     /// SwiftUI ViewBuilders (pattern conditions in builders are fragile).
     var isRinging: Bool {
