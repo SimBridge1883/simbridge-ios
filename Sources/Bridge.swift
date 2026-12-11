@@ -69,7 +69,7 @@ final class Bridge: ObservableObject {
         pingTimer?.invalidate(); pingTimer = nil
         refreshTimer?.invalidate(); refreshTimer = nil
         ws?.cancel(with: .goingAway, reason: nil); ws = nil
-        session?.invalidateAndCancel(nil); session = nil
+        session?.invalidateAndCancel(); session = nil
         DispatchQueue.main.async { self.linked = false }
     }
 
@@ -169,7 +169,7 @@ final class Bridge: ObservableObject {
     func send(_ obj: [String: Any]) {
         guard let ws else { return }
         guard JSONSerialization.isValidJSONObject(obj) else { log.add("WS: invalid JSON dropped"); return }
-        ws.send(JSONSerialization.data(withJSONObject: obj)) { [weak self] err in
+        ws.send(.data(JSONSerialization.data(withJSONObject: obj))) { [weak self] err in
             if let err { self?.log.add("WS: send failed — \(err.localizedDescription)") }
         }
     }

@@ -312,7 +312,7 @@ struct NewMessageView: View {
     @ObservedObject var bridge = Bridge.shared
     @Environment(\.dismiss) private var dismiss
     @State private var to = ""
-    @State private var body = ""
+    @State private var msgText = ""
 
     var body: some View {
         NavigationStack {
@@ -322,7 +322,7 @@ struct NewMessageView: View {
                         .keyboardType(.phonePad)
                 }
                 Section("Message") {
-                    TextField("Text message", text: $body, axis: .vertical).lineLimit(3...6)
+                    TextField("Text message", text: $msgText, axis: .vertical).lineLimit(3...6)
                 }
                 if !bridge.contacts.isEmpty {
                     Section("Contacts") {
@@ -347,7 +347,7 @@ struct NewMessageView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Send") {
                         let t = to.trimmingCharacters(in: .whitespaces)
-                        let b = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let b = msgText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !t.isEmpty, !b.isEmpty else { return }
                         bridge.sendSMS(t, b)
                         dismiss()
