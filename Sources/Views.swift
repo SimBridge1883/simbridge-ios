@@ -201,9 +201,11 @@ struct AvatarView: View {
 
     private func colorFor(_ s: String) -> Color {
         let palette: [Color] = [.blue, .orange, .green, .purple, .pink, .teal, .indigo]
-        var h: Int = 0
-        for ch in s.unicodeScalars { h = (h &* 31 &+ Int(ch.value)) }
-        return palette[h % palette.count]
+        // UNSIGNED fold: wrapping Int arithmetic can go NEGATIVE for emoji-heavy
+        // names (crash law: negative modulo → index out of range → brk 1).
+        var h: UInt = 0
+        for ch in s.unicodeScalars { h = (h &* 31 &+ ch.value) }
+        return palette[Int(h % UInt(palette.count))]
     }
 }
 

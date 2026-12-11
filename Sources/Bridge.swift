@@ -76,8 +76,13 @@ final class Bridge: ObservableObject {
     private func connect() {
         guard wanted else { return }
         let t = token
-        guard !t.isEmpty else { return }
-        let url = URL(string: "ws://127.0.0.1:8443/ws?t=\(t)")!
+        guard !t.isEmpty,
+              let url = URL(string: "ws://127.0.0.1:8443/ws?t=\(t)")
+        else {
+            log.add("WS: token missing or not URL-safe — rescan the QR")
+            DispatchQueue.main.async { self.linked = false }
+            return
+        }
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 300
