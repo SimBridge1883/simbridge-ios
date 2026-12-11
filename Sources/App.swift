@@ -1,5 +1,5 @@
 import UIKit
-import WebKit
+import SwiftUI
 import AVFoundation
 import Network
 
@@ -8,6 +8,9 @@ import Network
 final class ConnectionLog {
     static let shared = ConnectionLog()
     private(set) var lines: [String] = []
+    // v2.0: Bridge/AudioEngine callbacks arrive on network threads — the log
+    // must be thread-safe now (v1.4 wrote it only from the main thread).
+    private let lock = NSLock()
     private let fmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -15,11 +18,17 @@ final class ConnectionLog {
     }()
 
     func add(_ s: String) {
+        lock.lock()
         lines.append("\(fmt.string(from: Date()))  \(s)")
         if lines.count > 150 { lines.removeFirst(lines.count - 150) }
+        lock.unlock()
     }
 
-    var text: String { lines.joined(separator: "\n") }
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.joined(separator: "\n")
+    }
 }
 
 // MARK: - App state machine
@@ -28,81 +37,62 @@ enum SBState {
     case welcome
     case discovering
     case connecting
-    case loading
     case ready
     case failed(String, Bool)   // reason, localNetworkPermissionSuspect
 }
 
-/// SIMBridge native iOS shell (v1.1 — twinimy-style connection model).
+/// SIMBridge native iOS app (v2.0 — DIRECT, no web app).
 ///
-/// v1.1 changes vs v1.0:
-/// - Auto-discovery: NWBrowser looks for the Android phone's mDNS service
-///   (simbridge._https._tcp) and connects to whatever IP the phone currently
-///   has. No host typing, ever.
-/// - QR camera scan for one-time pairing (the Android QR carries
-///   https://simbridge.local:8443/?t=…). Manual token entry stays as the
-///   second path.
-/// - A designed status screen for EVERY state — welcome / discovering /
-///   connecting / loading / failed(reason) — so the app can never show a
-///   silent black screen again.
-/// - Floating ⚙ button (always tappable) + shake, action-sheet menu with
-///   connection log / forget phone / scan / manual.
-/// - Local Network permission guidance card when iOS blocks the LAN.
+/// v2.0 replaces the full-screen WKWebView shell with a REAL native app:
+/// - All screens are SwiftUI (Messages / Recents / Keypad / Contacts / Settings).
+/// - The app is the WebSocket client itself: Bridge.swift opens
+///   ws://127.0.0.1:8443/ws through the proven Tunnel — iPhone app talks to
+///   the Android app directly, no web page in the middle.
+/// - CallKit is driven by Bridge events (call.ring / call.state), not by
+///   injected page hooks.
+/// - PHASE-1 HYBRID AUDIO (user decision): call audio still runs the
+///   field-proven web engine inside a 1×1 hidden WKWebView (AudioEngine.swift
+///   + bundled AudioEngine.html). Phase 2 = pure AVAudioEngine.
 ///
-/// Everything else is v1.0, field-proven:
-/// - Full-screen WKWebView loading the SAME SIMBridge UI through the local
-///   TCP tunnel (Tunnel.swift).
-/// - Background audio keepalive keeps the process alive for hours — how the
-///   iPhone hears incoming calls without APNs.
-/// - CallKit bridge (CallCenter.swift) shows the real native call card.
+/// Everything below is the field-proven v1.x connection skeleton:
+/// - Auto-discovery (mDNS + endpoint identity), token from QR or manual.
+/// - Background audio keepalive keeps the process alive for hours.
+/// - A designed status screen for EVERY pre-ready state — never a black screen.
 @main
-final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     static weak var shared: AppDelegate?
 
-    private var webView: WKWebView?
     private var keepalivePlayer: AVAudioPlayer?
     private let statusView = StatusView()
     private var permSuspect = false
     private var state: SBState = .welcome
-    private var reloadRetries = 0
+    private var nativeShown = false
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AppDelegate.shared = self
 
-        CallCenter.shared.onAnswer = { [weak self] in
-            self?.runJS("if (typeof doAnswer === 'function') { doAnswer(); }")
+        CallCenter.shared.onAnswer = {
+            Bridge.shared.answer()
         }
-        CallCenter.shared.onDecline = { [weak self] in
-            self?.runJS("if (typeof decline === 'function') { decline(); }")
+        CallCenter.shared.onDecline = {
+            Bridge.shared.endCall()
         }
 
         startKeepalive()
 
-        NotificationCenter.default.addObserver(forName: Notification.Name("sb.settings"), object: nil, queue: .main) { [weak self] _ in
-            self?.openMenu()
-        }
-        // "Always opens connected": if the app comes back to the foreground
-        // while the last pipeline failed, try again right away.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             if case .failed = self.state { self.startPipeline() }
+            else if case .ready = self.state { Bridge.shared.start() }
         }
 
-        // Window/UI creation happens in SceneDelegate.scene(_:willConnectTo:)
-        // — iOS 27 aborts AppDelegate-only window creation (see crash log:
-        // UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption).
-        // Keepalive + observers started above so sockets/audio are ready;
-        // the pipeline starts exactly once, from buildUI().
+        // Window/UI creation happens in SceneDelegate.scene(_:willConnectTo:) —
+        // iOS 27 aborts AppDelegate-only window creation (v1.4 field crash law).
         return true
     }
 
-    /// Scene configuration, supplied programmatically. iOS prefers this over
-    /// the Info.plist name lookup: plist stores the class as a plain string
-    /// and NSClassFromString("SceneDelegate") returns nil for Swift classes
-    /// (their runtime name is mangled) → scene delegate never loads → no
-    /// window → black screen. Passing the class directly cannot miss.
     func application(_ application: UIApplication,
                      configurationForConnecting connectingSceneSession: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
@@ -116,55 +106,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         if window != nil { return }   // idempotent — scene callback can repeat
 
         let w = UIWindow(windowScene: windowScene)
-        let cfg = WKWebViewConfiguration()
-        cfg.allowsInlineMediaPlayback = true
-        // iOS 26 SDK removed WKWebViewConfiguration.mediaTypesRequiringUserAction —
-        // the modern knob lives on WKWebpagePreferences.
-        let prefs = WKWebpagePreferences()
-        prefs.allowsContentJavaScript = true
-        cfg.defaultWebpagePreferences = prefs
-        cfg.websiteDataStore = .default()
-        cfg.userContentController.addUserScript(
-            WKUserScript(source: Self.injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        cfg.userContentController.add(self, name: "sbRing")
-        cfg.userContentController.add(self, name: "sbAnswer")
-        cfg.userContentController.add(self, name: "sbDecline")
-        cfg.userContentController.add(self, name: "sbDisarmAfter")
-
-        let wv = WKWebView(frame: w.bounds, configuration: cfg)
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        wv.backgroundColor = .black
-        wv.isOpaque = false
 
         let root = RootViewController()
-        root.view.backgroundColor = .black
-        root.view.addSubview(wv)
+        root.view.backgroundColor = .systemBackground
 
         statusView.frame = root.view.bounds
         statusView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         statusView.isHidden = true
         root.view.addSubview(statusView)
 
-        let gear = UIButton(type: .system)
-        gear.setTitle("⚙", for: .normal)
-        gear.tintColor = .white
-        gear.titleLabel?.font = .systemFont(ofSize: 16)
-        gear.backgroundColor = UIColor(white: 0, alpha: 0.45)
-        gear.layer.cornerRadius = 16
-        gear.translatesAutoresizingMaskIntoConstraints = false
-        gear.addTarget(self, action: #selector(gearTapped), for: .touchUpInside)
-        root.view.addSubview(gear)
-        NSLayoutConstraint.activate([
-            gear.topAnchor.constraint(equalTo: root.view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            gear.trailingAnchor.constraint(equalTo: root.view.trailingAnchor, constant: -14),
-            gear.widthAnchor.constraint(equalToConstant: 32),
-            gear.heightAnchor.constraint(equalToConstant: 32)
-        ])
-
         w.rootViewController = root
-        self.webView = wv
         self.window = w
         w.makeKeyAndVisible()
 
@@ -183,7 +134,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         }
     }
 
-    // MARK: - Connection pipeline: discover → connect → load → ready
+    // MARK: - Connection pipeline: discover → connect → native UI
 
     func log(_ s: String) {
         print("[SB] \(s)")
@@ -199,7 +150,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         state = s
         if case .ready = s {
             statusView.isHidden = true
-        } else {
+        } else if !nativeShown {
             statusView.configure(s)
             statusView.isHidden = false
         }
@@ -207,6 +158,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
 
     func startPipeline() {
         CallCenter.shared.endNativeIfAny()
+        AudioEngine.shared.stop()
         Discovery.shared.stop()
         Tunnel.shared.stop()
         Tunnel.shared.forwardEndpoint = nil
@@ -269,7 +221,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
             waited += 0.5
             if Tunnel.shared.listening {
                 timer.invalidate()
-                self.phaseLoad()
+                self.phaseReady()
             } else if waited >= 8.0 {
                 timer.invalidate()
                 self.fail("Could not open the local bridge to the Android phone.", perm: self.permSuspect)
@@ -278,52 +230,48 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         RunLoop.main.add(t, forMode: .common)
     }
 
-    private func phaseLoad() {
-        setState(.loading)
-        reloadRetries = 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.reload() }
+    /// v2.0: no page to load — the tunnel is up, so start the DIRECT native
+    /// client (its own WS through the tunnel) and swap in the SwiftUI app.
+    private func phaseReady() {
+        setState(.ready)
+        log("Ready — native UI live (direct app-to-app link)")
+        showNativeUI()
+        Bridge.shared.start()
+        // pre-warm the hidden audio engine so accept-to-hear stays short
+        AudioEngine.shared.prime()
     }
 
-    func reload() {
-        guard let wv = webView else { return }
-        let t = (UserDefaults.standard.string(forKey: "sb_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let urlString = t.isEmpty ? "http://127.0.0.1:8443/" : "http://127.0.0.1:8443/?t=\(t)"
-        if let url = URL(string: urlString) {
-            wv.load(URLRequest(url: url))
+    // MARK: - native UI swap
+
+    private func showNativeUI() {
+        guard !nativeShown, let root = window?.rootViewController as? RootViewController else { return }
+        let hosting = UIHostingController(rootView: RootView())
+        hosting.view.backgroundColor = .systemBackground
+        root.addChild(hosting)
+        root.view.addSubview(hosting.view)
+        hosting.view.frame = root.view.bounds
+        hosting.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hosting.didMove(toParent: root)
+        statusView.isHidden = true
+        nativeShown = true
+    }
+
+    private func hideNativeUI() {
+        guard nativeShown, let root = window?.rootViewController as? RootViewController else { return }
+        root.children.forEach { vc in
+            if vc is UIHostingController<RootView> {
+                vc.willMove(toParent: nil)
+                vc.view.removeFromSuperview()
+                vc.removeFromParent()
+            }
         }
+        nativeShown = false
     }
 
     private func fail(_ reason: String, perm: Bool) {
         if perm { permSuspect = true }
         log("FAILED: \(reason)")
         setState(.failed(reason, permSuspect))
-    }
-
-    private func ready() {
-        setState(.ready)
-        log("Ready — SIMBridge dashboard loaded")
-    }
-
-    /// The page is the real SIMBridge UI only when its own top-level
-    /// functions exist (armRing etc.). Probes until it appears.
-    private func probeReadiness() {
-        var tries = 0
-        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            tries += 1
-            if tries > 8 {
-                timer.invalidate()
-                self.fail("The page loaded but the SIMBridge app did not appear. The token is probably wrong — scan the QR again or enter the token.", perm: false)
-                return
-            }
-            self.webView?.evaluateJavaScript("(typeof armRing === 'function')") { r, _ in
-                if (r as? Bool) == true {
-                    timer.invalidate()
-                    self.ready()
-                }
-            }
-        }
-        RunLoop.main.add(t, forMode: .common)
     }
 
     // MARK: - Token / host parsing (shared by QR scan + manual entry)
@@ -416,9 +364,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         root.present(alert, animated: true)
     }
 
-    // MARK: - ⚙ menu (always available — even over a failed state)
+    // MARK: - menu (shake gesture + forget from native Settings)
 
-    @objc private func gearTapped() { openMenu() }
+    /// Public entry for the shake gesture.
+    func openMenuPublic() { openMenu() }
 
     private func openMenu() {
         guard let root = window?.rootViewController else { return }
@@ -456,6 +405,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
         root.present(a, animated: true)
     }
 
+    /// Called from native SwiftUI Settings ("Forget Android phone").
+    func forgetFlowNative() {
+        forgetFlow()
+    }
+
     private func forgetFlow() {
         guard let root = window?.rootViewController else { return }
         let a = UIAlertController(title: "Forget this phone",
@@ -466,9 +420,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
             d.removeObject(forKey: "sb_token")
             d.removeObject(forKey: "sb_host")
             d.removeObject(forKey: "sb_host_saved")
+            Bridge.shared.stop()
             Tunnel.shared.stop()
             Tunnel.shared.forwardEndpoint = nil
             Discovery.shared.stop()
+            CallCenter.shared.endNativeIfAny()
+            self?.hideNativeUI()
             self?.log("Forgotten — waiting for a new QR")
             self?.setState(.welcome)
         })
@@ -500,132 +457,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, WKScriptMessageHand
             }
         } catch { }
     }
-
-    // MARK: - JS bridge helpers
-
-    private func runJS(_ js: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
-        }
-    }
-
-    /// Ask the page for its live call phase, then hand it to CallCenter.
-    private func withPagePhase(_ cb: @escaping (String) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(
-                "(function(){ try { return (typeof call!=='undefined'&&call)?(call.phase||''):''; } catch(e){ return ''; } })()") { r, _ in
-                cb((r as? String) ?? "")
-            }
-        }
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        let body = (message.body as? String) ?? "{}"
-        switch message.name {
-        case "sbRing":
-            CallCenter.shared.pageRing(snapshot: body)
-        case "sbAnswer":
-            CallCenter.shared.pageAnswer(snapshot: body)
-            // The answer may be in flight for a moment — poll until the page
-            // goes active so the native card connects instead of staying incoming.
-            pollUntilActive()
-        case "sbDecline":
-            CallCenter.shared.pageDecline(snapshot: body)
-        case "sbDisarmAfter":
-            withPagePhase { CallCenter.shared.pageDisarmAfter(phase: $0) }
-        default: break
-        }
-    }
-
-    private func pollUntilActive() {
-        var tries = 0
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] t in
-            tries += 1
-            if tries > 8 { t.invalidate(); return }
-            self?.withPagePhase { phase in
-                if phase == "active" { CallCenter.shared.markConnectedPublic(); t.invalidate() }
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    // MARK: - WKNavigationDelegate / WKUIDelegate
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard case .loading = state else { return }
-        probeReadiness()
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handleLoadFailure(error)
-    }
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handleLoadFailure(error)
-    }
-
-    /// -999 (NSURLErrorCancelled) is WKWebView cancelling its own provisional
-    /// navigation — treat it as benign with one quiet retry, not a failure.
-    private func handleLoadFailure(_ error: Error) {
-        guard case .loading = state else { return }
-        let ns = error as NSError
-        if ns.code == NSURLErrorCancelled {
-            if reloadRetries < 2 {
-                reloadRetries += 1
-                log("Load cancelled — retrying (\(reloadRetries)/2)…")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                    guard let self, case .loading = self.state else { return }
-                    self.reload()
-                }
-            } else {
-                fail("The page load kept getting cancelled. The Android bridge looks unhealthy — check the Android app is LIVE and try again.", perm: false)
-            }
-            return
-        }
-        fail("Page failed to load: \(error.localizedDescription)", perm: false)
-    }
-
-    func webView(_ webView: WKWebView,
-                 decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if case .loading = state,
-           let http = navigationResponse.response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            fail("The Android phone answered HTTP \(http.statusCode). HTTP 401/403 usually means the token is wrong — scan the QR again.", perm: false)
-            decisionHandler(.cancel)
-            return
-        }
-        decisionHandler(.allow)
-    }
-
-    func webView(_ webView: WKWebView,
-                 requestMediaCapturePermissionFor initiatedByFrame: WKFrameInfo,
-                 type: WKMediaCaptureType,
-                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(.grant)
-    }
-
-    // MARK: - Injected script
-
-    private static let injectedJS = """
-    (function(){
-      if (window.__sbNative) return; window.__sbNative = true;
-      function snap(){ try { return JSON.stringify({ phase: (typeof call!=='undefined'&&call)?(call.phase||''):'', name: (typeof call!=='undefined'&&call&&call.name)||'', number: (typeof call!=='undefined'&&call&&call.number)||'' }); } catch(e){ return '{}'; } }
-      function post(n,p){ try { window.webkit.messageHandlers[n].postMessage(p); } catch(e){} }
-      if (typeof window.armRing === 'function') { var oa = window.armRing; window.armRing = function(){ post('sbRing', snap()); return oa.apply(this, arguments); }; }
-      if (typeof window.doAnswer === 'function') { var od = window.doAnswer; window.doAnswer = function(){ post('sbAnswer', snap()); return od.apply(this, arguments); }; }
-      if (typeof window.decline === 'function') { var oc = window.decline; window.decline = function(){ post('sbDecline', snap()); return oc.apply(this, arguments); }; }
-      if (typeof window.disarmRing === 'function') { var ou = window.disarmRing; window.disarmRing = function(){ var r = ou.apply(this, arguments); setTimeout(function(){ post('sbDisarmAfter', snap()); }, 900); return r; }; }
-    })();
-    """
 }
 
-/// Root view controller: shake the phone to open the ⚙ menu.
+/// Root view controller: shake the phone to open the connection menu.
 final class RootViewController: UIViewController {
     override var canBecomeFirstResponder: Bool { true }
     override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
         if motion == .motionShake {
-            NotificationCenter.default.post(name: Notification.Name("sb.settings"), object: nil)
+            AppDelegate.shared?.openMenuPublic()
         }
     }
 }
@@ -645,7 +484,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-// MARK: - Status screen (every state gets a designed screen — never black)
+// MARK: - Status screen (every pre-ready state gets a designed screen — never black)
 
 final class StatusView: UIView {
     private let colBlue = UIColor(red: 0.039, green: 0.518, blue: 1.0, alpha: 1)      // #0A84FF
@@ -814,7 +653,7 @@ final class StatusView: UIView {
         case .welcome:
             headlineLabel.text = "Welcome to SIMBridge"
             headlineLabel.textColor = colBlue
-            detailLabel.text = "Scan the QR code shown in the Android app (or enter the token). You do this once — after that SIMBridge finds your phone and connects by itself, every time."
+            detailLabel.text = "Scan the QR code shown in the Android app (or enter the token). You do this once — after that SIMBridge finds your phone and connects by itself, every time. v2.0 is a fully native app: no web UI, the iPhone app talks to the Android app directly."
             spinner.stopAnimating()
             btnScan.isHidden = false
             btnManual.isHidden = false
@@ -847,18 +686,6 @@ final class StatusView: UIView {
             checkCard.isHidden = true
             logTitle.isHidden = false
             logView.isHidden = false
-        case .loading:
-            headlineLabel.text = "Loading SIMBridge…"
-            headlineLabel.textColor = colBlue
-            detailLabel.text = "Downloading the dashboard through the tunnel."
-            spinner.startAnimating()
-            btnScan.isHidden = true
-            btnManual.isHidden = true
-            btnRetry.isHidden = true
-            btnForget.isHidden = true
-            checkCard.isHidden = true
-            logTitle.isHidden = false
-            logView.isHidden = false
         case .ready:
             break
         case .failed(let reason, let perm):
@@ -883,7 +710,7 @@ final class StatusView: UIView {
     @objc private func tapForget() { onForget?() }
 }
 
-// MARK: - QR scanner (one-time pairing, twinimy-style)
+// MARK: - QR scanner (one-time pairing)
 
 final class QRScanner: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Void)?

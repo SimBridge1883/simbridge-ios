@@ -2,9 +2,16 @@ import Foundation
 import CallKit
 import AVFoundation
 
+/// CallKit front-end for SIMBridge (v2.0 — BRIDGE-DRIVEN).
+///
+/// v1.x mirrored the web page via injected JS hooks. v2.0 has no web page —
+/// the native WS client (Bridge) delivers call.ring / call.state and this
+/// class turns them into the REAL native call card: lock-screen card, loud
+/// ring on ringer volume, native Answer / Decline buttons.
 final class CallCenter: NSObject, CXProviderDelegate {
     static let shared = CallCenter()
 
+    // Wired once from AppDelegate.
     var onAnswer: (() -> Void)?
     var onDecline: (() -> Void)?
 
@@ -18,7 +25,8 @@ final class CallCenter: NSObject, CXProviderDelegate {
 
     static func makeConfig() -> CXProviderConfiguration {
         let c = CXProviderConfiguration(localizedName: "SIMBridge")
-    // iOS 26 SDK removed ringtoneName — default ringtone plays on the ringer volume
+        // iOS 26 SDK removed ringtoneName — CallKit plays the default ringtone
+        // on the RINGER volume (still a real, loud ring).
         c.maximumCallGroups = 1
         c.maximumCallsPerCallGroup = 1
         c.supportsVideo = false
@@ -31,52 +39,40 @@ final class CallCenter: NSObject, CXProviderDelegate {
         provider.setDelegate(self, queue: .main)
     }
 
-    // MARK: - Page events
+    // MARK: - Bridge events (v2.0 source of truth)
 
-    func pageRing(snapshot: String) {
+    /// Bridge saw call.ring (or a ringing bootstrap replay) — show the native card.
+    func bridgeRing(number: String, name: String?) {
         guard state != .connected, state != .incoming else { return }
-        let name = Self.field(snapshot, "name")
-        let number = Self.field(snapshot, "number")
-        let display = name.isEmpty ? (number.isEmpty ? "SIMBridge call" : number) : name
         answerSeen = false
         uuid = UUID()
         state = .incoming
+        let display = name ?? (number.isEmpty ? "SIMBridge call" : number)
         let update = CXCallUpdate()
         update.hasVideo = false
-        if !name.isEmpty { update.localizedCallerName = display }
+        if let name, !name.isEmpty { update.localizedCallerName = display }
         update.remoteHandle = CXHandle(type: .phoneNumber, value: display)
         guard let u = uuid else { return }
         provider.reportNewIncomingCall(with: u, update: update) { _ in }
     }
 
-    func pageAnswer(snapshot: String) {
-        guard state == .incoming, !answerSeen else { return }
-        answerSeen = true
-        requestAnswer()
+    /// Bridge saw offhook — the call is connected.
+    func bridgeConnected() {
+        guard state == .incoming else { return }
+        if !answerSeen { answerSeen = true; requestAnswer() }
+        markConnected()
     }
 
-    func pageDecline(snapshot: String) {
+    /// Bridge saw idle — the call is over.
+    func bridgeEnded() {
         if state == .incoming || state == .connected { endNative() }
-    }
-
-    func pageDisarmAfter(phase: String) {
-        switch state {
-        case .incoming:
-            if answerSeen {
-                if phase == "active" { markConnected() }
-            } else if phase != "ringing" {
-                endNative()
-            }
-        case .connected:
-            if phase != "active" && phase != "ringing" { endNative() }
-        default: break
-        }
+        else { state = .none; uuid = nil }
     }
 
     // MARK: - Native-driven transitions
 
-    func markConnectedPublic() { markConnected() }
-
+    /// Called when the user changes the connection settings — tear down any
+    /// native call card so it never goes stale across a reconnect.
     func endNativeIfAny() {
         if state == .incoming || state == .connected { endNative() }
         else { state = .none; uuid = nil }
@@ -85,7 +81,7 @@ final class CallCenter: NSObject, CXProviderDelegate {
     func endNative() {
         state = .ended
         guard let u = uuid else { return }
-        let action = CXEndCallAction(call: u)
+        let action = CXEndCallAction(callUUID: u)
         let tx = CXTransaction(action: action)
         controller.request(tx) { _ in }
         provider.reportCall(with: u, endedAt: Date(), reason: .remoteEnded)
@@ -95,7 +91,7 @@ final class CallCenter: NSObject, CXProviderDelegate {
 
     private func requestAnswer() {
         guard let u = uuid else { return }
-        let action = CXAnswerCallAction(call: u)
+        let action = CXAnswerCallAction(callUUID: u)
         let tx = CXTransaction(action: action)
         controller.request(tx) { _ in }
     }
@@ -103,13 +99,6 @@ final class CallCenter: NSObject, CXProviderDelegate {
     private func markConnected() {
         guard state == .incoming else { return }
         state = .connected
-    }
-
-    private static func field(_ json: String, _ key: String) -> String {
-        guard let range = json.range(of: "\"\(key)\":\"") else { return "" }
-        let tail = json[range.upperBound...]
-        if let end = tail.firstIndex(of: "\"") { return String(tail[..<end]) }
-        return ""
     }
 
     // MARK: - CXProviderDelegate
@@ -122,7 +111,8 @@ final class CallCenter: NSObject, CXProviderDelegate {
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         state = .connected
         action.fulfill()
-        onAnswer?()
+        answerSeen = true
+        onAnswer?()   // → Bridge.answer() (+ AudioEngine warm path)
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
@@ -130,10 +120,18 @@ final class CallCenter: NSObject, CXProviderDelegate {
         let wasIncoming = (state == .incoming)
         state = .ended
         uuid = nil
-        if wasIncoming { onDecline?() }
+        if wasIncoming { onDecline?() }   // → Bridge.endCall()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { if self.state == .ended { self.state = .none } }
     }
 
-    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) { }
-    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) { }
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        // The hidden AudioEngine WebView owns the real audio graph; this only
+        // marks the CallKit session active so the card shows "connected".
+        try? audioSession.setCategory(.playAndRecord, options: [.mixWithOthers, .defaultToSpeaker])
+        try? audioSession.setActive(true)
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+    }
 }
