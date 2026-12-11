@@ -204,7 +204,7 @@ struct AvatarView: View {
         // UNSIGNED fold: wrapping Int arithmetic can go NEGATIVE for emoji-heavy
         // names (crash law: negative modulo → index out of range → brk 1).
         var h: UInt = 0
-        for ch in s.unicodeScalars { h = (h &* 31 &+ ch.value) }
+        for ch in s.unicodeScalars { h = (h &* 31 &+ UInt(ch.value)) }
         return palette[Int(h % UInt(palette.count))]
     }
 }
