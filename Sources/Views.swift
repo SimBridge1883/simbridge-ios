@@ -914,7 +914,7 @@ struct CallOverlayView: View {
     private func whoSub() -> String {
         switch bridge.call {
         case .ringing(let n, _): return n.isEmpty ? "" : n
-        case .active(_, let n, let t):
+        case .active(let n, _, let t):
             let mm = String(format: "%02d", t / 60)
             let ss = String(format: "%02d", t % 60)
             return n.isEmpty ? "\(mm):\(ss)" : "\(n) · \(mm):\(ss)"

@@ -157,7 +157,7 @@ final class Bridge: ObservableObject {
                 case .data(let data): break   // audio frames belong to AudioEngine
                 @unknown default: break
                 }
-                if self.ws === task { self.receiveLoop(task) }
+                if let tsk = task, self.ws === tsk { self.receiveLoop(tsk) }
             case .failure(let err):
                 self.scheduleReconnect(err.localizedDescription)
             }
@@ -168,8 +168,11 @@ final class Bridge: ObservableObject {
 
     func send(_ obj: [String: Any]) {
         guard let ws else { return }
-        guard JSONSerialization.isValidJSONObject(obj) else { log.add("WS: invalid JSON dropped"); return }
-        ws.send(.data(JSONSerialization.data(withJSONObject: obj))) { [weak self] err in
+        guard JSONSerialization.isValidJSONObject(obj),
+              let payload = try? JSONSerialization.data(withJSONObject: obj) else {
+            log.add("WS: invalid JSON dropped"); return
+        }
+        ws.send(.data(payload)) { [weak self] err in
             if let err { self?.log.add("WS: send failed — \(err.localizedDescription)") }
         }
     }

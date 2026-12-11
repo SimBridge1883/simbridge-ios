@@ -81,7 +81,7 @@ final class CallCenter: NSObject, CXProviderDelegate {
     func endNative() {
         state = .ended
         guard let u = uuid else { return }
-        let action = CXEndCallAction(callUUID: u)
+        let action = CXEndCallAction(call: u)
         let tx = CXTransaction(action: action)
         controller.request(tx) { _ in }
         provider.reportCall(with: u, endedAt: Date(), reason: .remoteEnded)
@@ -91,7 +91,7 @@ final class CallCenter: NSObject, CXProviderDelegate {
 
     private func requestAnswer() {
         guard let u = uuid else { return }
-        let action = CXAnswerCallAction(callUUID: u)
+        let action = CXAnswerCallAction(call: u)
         let tx = CXTransaction(action: action)
         controller.request(tx) { _ in }
     }
