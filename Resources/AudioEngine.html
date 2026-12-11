@@ -1,0 +1,116 @@
+<!doctype html>
+<!--
+  SIMBridge AudioEngine (bundled in the iOS app) — PHASE-1 HYBRID AUDIO.
+  Invisible: it renders nothing. It is the field-proven web audio graph from
+  iphone.html (v3.87) reduced to its essentials and driven by native commands:
+
+    sb.setToken(tok)  — token for its own WS leg (ws://127.0.0.1:8443 via Tunnel)
+    sb.ensure()       — idempotent connect
+    sb.start()        — {t:'audio.start'} + open mic capture (PCM16 @16 kHz up)
+    sb.stop()         — {t:'audio.stop'} + tear down capture, keep graph
+    sb.setMuted(bool) — mute = NO uplink frames leave the iPhone (real mute law)
+    sb.setSpeaker(b)  — far-side gain 2.5 (speaker) / 0.9 (normal)
+
+  Down-link: binary WS frames = 16 kHz mono PCM16 — DC-bias removal, soft clip,
+  ~50 ms jitter buffer on the audio clock (all identical to the shipped page).
+-->
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body><script>
+window.sb = (function(){
+  var TOKEN = '';
+  var ws = null, audio = null, muted = false, speaker = false, wantUp = false;
+
+  function log(msg){ try { window.webkit.messageHandlers.sbAudioReady.postMessage(msg); } catch(e){} }
+
+  function connect(){
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    if (!TOKEN) return;
+    try { ws = new WebSocket('ws://127.0.0.1:8443/ws?t=' + encodeURIComponent(TOKEN)); }
+    catch (e) { log('ws open failed: ' + e.message); return; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = function(){ if (wantUp) up(true); };
+    ws.onclose = function(){ if (wantUp) setTimeout(connect, 1200); };
+    ws.onmessage = function(ev){ if (ev.data instanceof ArrayBuffer && audio) audio.play(ev.data); };
+  }
+
+  function initAudio(){
+    if (audio) return;
+    var ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') ctx.resume();
+    var A = { ctx: ctx, dcx: 0, node: null, stream: null, proc: null };
+    var spk = ctx.createGain(); spk.gain.value = speaker ? 2.5 : 0.9; spk.connect(ctx.destination);
+    A.spk = spk;
+    A.playT = 0;
+    A.play = function(bytes){
+      if (!audio) return;
+      var i16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength/2);
+      if (i16.length === 0) return;
+      var buf = ctx.createBuffer(1, i16.length, 16000);
+      var ch = buf.getChannelData(0);
+      for (var i=0;i<i16.length;i++){
+        var x = i16[i]/32768;
+        A.dcx = A.dcx + 0.002*(x - A.dcx);
+        var y = x - A.dcx;
+        y = y > 1 ? 1 : (y < -1 ? -1 : y);
+        ch[i] = y;
+      }
+      if (A.playT < ctx.currentTime || A.playT > ctx.currentTime + 0.4) A.playT = ctx.currentTime + 0.05;
+      var src = ctx.createBufferSource(); src.buffer = buf; src.connect(A.spk);
+      src.start(A.playT);
+      A.playT += i16.length/16000;
+    };
+    A.startCapture = function(stream){
+      try { if (A.stream) A.stream.getTracks().forEach(function(t){ t.stop(); }); } catch(e){}
+      try { if (A.proc) A.proc.disconnect(); } catch(e){}
+      try { if (A.node) A.node.disconnect(); } catch(e){}
+      A.stream = stream;
+      var srcNode = ctx.createMediaStreamSource(stream);
+      var proc = ctx.createScriptProcessor(4096, 1, 1);
+      var down = new Float32Array(4096/3+2);
+      proc.onaudioprocess = function(ev){
+        if (muted) return;
+        var inp = ev.inputBuffer.getChannelData(0);
+        var di = 0;
+        for (var i=0;i<inp.length;i+=3) down[di++] = inp[i];
+        var out = new Int16Array(di);
+        for (var j=0;j<di;j++){ var v = Math.max(-1, Math.min(1, down[j])); out[j] = v < 0 ? v*32768 : v*32767; }
+        if (ws && ws.readyState === 1 && out.length) ws.send(out.buffer);
+      };
+      srcNode.connect(proc); proc.connect(ctx.destination);
+      A.node = srcNode; A.proc = proc;
+      log('capture');
+    };
+    A.stopCapture = function(){
+      try { if (A.proc) A.proc.disconnect(); } catch(e){}
+      try { if (A.node) A.node.disconnect(); } catch(e){}
+      try { if (A.stream) A.stream.getTracks().forEach(function(t){ t.stop(); }); } catch(e){}
+      A.proc = null; A.node = null; A.stream = null;
+    };
+    audio = A;
+  }
+
+  function up(on){
+    initAudio();
+    if (on){
+      if (audio.ctx.state === 'suspended') audio.ctx.resume();
+      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}})
+          .then(function(stream){ audio.startCapture(stream); })
+          .catch(function(e){ log('mic denied: ' + e.message); });
+      } else log('no getUserMedia');
+    } else {
+      audio.stopCapture();
+    }
+  }
+
+  return {
+    setToken: function(t){ if (t && t !== TOKEN) { TOKEN = t; connect(); } },
+    ensure: function(){ connect(); },
+    start: function(){ wantUp = true; connect(); if (ws && ws.readyState === 1){ try { ws.send(JSON.stringify({t:'audio.start'})); } catch(e){} } up(true); },
+    stop:  function(){ wantUp = false; if (ws && ws.readyState === 1){ try { ws.send(JSON.stringify({t:'audio.stop'})); } catch(e){} } up(false); },
+    setMuted: function(m){ muted = m; },
+    setSpeaker: function(sp){ speaker = sp; if (audio && audio.spk) audio.spk.gain.value = sp ? 2.5 : 0.9; }
+  };
+})();
+try { window.webkit.messageHandlers.sbAudioReady.postMessage('boot'); } catch(e){}
+</script></body></html>
