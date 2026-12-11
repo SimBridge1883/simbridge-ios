@@ -58,9 +58,28 @@ final class CallCenter: NSObject, CXProviderDelegate {
 
     /// Bridge saw offhook — the call is connected.
     func bridgeConnected() {
-        guard state == .incoming else { return }
-        if !answerSeen { answerSeen = true; requestAnswer() }
-        markConnected()
+        guard state != .connected else { return }
+        if state == .incoming {
+            if !answerSeen { answerSeen = true; requestAnswer() }
+            markConnected()
+            return
+        }
+        // 3.89 LATE-CARD LAW (field: the ring crossed a reconnect, the single
+        // call.ring was lost, the user answered ON THE ANDROID — the replayed
+        // call.restore then arrived with no native card at all because state
+        // was .none). Synthesize a connected-call card: report the incoming
+        // call, then immediately mark it connected so the card stays as the
+        // live-call surface. Annoying-but-correct beats silent.
+        uuid = UUID()
+        state = .connected
+        answerSeen = true
+        let update = CXCallUpdate()
+        update.hasVideo = false
+        update.remoteHandle = CXHandle(type: .phoneNumber, value: "SIMBridge call")
+        guard let u = uuid else { return }
+        provider.reportNewIncomingCall(with: u, update: update) { [weak self] _ in
+            self?.provider.reportCall(with: u, connectedAt: Date())
+        }
     }
 
     /// Bridge saw idle — the call is over.

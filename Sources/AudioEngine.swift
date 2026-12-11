@@ -64,7 +64,10 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
         wv.navigationDelegate = self
         wv.scrollView.isScrollEnabled = false
         wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        wv.isUserInteractionEnabled = false
+        // interaction ENABLED — WebKit treats an interaction-disabled WebView as a
+        // candidate for suspension; the SwiftUI layer above intercepts every touch
+        // anyway, so nothing on the hidden page is ever tapped by accident.
+        wv.isUserInteractionEnabled = true
         root.insertSubview(wv, at: 0)   // bottom of the stack — behind ALL native UI
         webView = wv
         wv.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())

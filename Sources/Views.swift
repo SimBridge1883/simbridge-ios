@@ -693,8 +693,12 @@ struct SettingsView: View {
                         Text(bridge.hdLive ? "live" : "relay mode")
                             .font(.caption).foregroundColor(bridge.hdLive ? .green : .secondary)
                     }
-                    Text("Call audio uses the built-in relay engine. Far side audio streams to this phone; your mic goes back over the tunnel.")
-                        .font(.caption).foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Your voice: iPhone mic → Android speaker → into the call (relay — this ROM blocks the raw engine).")
+                        Text("Their voice: reaches this phone ONLY while the ANDROID CALL IS ON SPEAKERPHONE — the Android's mic then hears them and streams here. Do not turn the Android speakerphone off during a call.")
+                        Text("Keep the two phones close to each other while talking.")
+                    }
+                    .font(.caption).foregroundColor(.secondary)
                 }
 
                 Section("Wake push (no cloud)") {
