@@ -17,7 +17,7 @@ struct RootView: View {
                 RecentsView()
                     .tabItem { Label("Recents", systemImage: "clock.fill") }
                 KeypadView()
-                    .tabItem { Label("Keypad", systemImage: "dialpad") }
+                    .tabItem { Label("Keypad", systemImage: "keypad") }
                 ContactsView()
                     .tabItem { Label("Contacts", systemImage: "person.2.fill") }
                 SettingsView()
@@ -880,7 +880,7 @@ struct CallOverlayView: View {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
                             bridge.setMute(!bridge.callMuted)
                         }
-                        GridBtn(icon: "dialpad", label: "keypad", active: dtmfOpen) {
+                        GridBtn(icon: "keypad", label: "keypad", active: dtmfOpen) {
                             withAnimation(.easeInOut(duration: 0.18)) { dtmfOpen.toggle() }
                         }
                         GridBtn(icon: "speaker.wave.3.fill", label: "speaker", active: bridge.callSpeaker) {

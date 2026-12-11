@@ -31,7 +31,7 @@ final class Bridge: ObservableObject {
     // MARK: transport state
     private var ws: URLSessionWebSocketTask?
     private var session: URLSession?
-    private var pingTimer: Timer?
+    private var heartbeatTimer: Timer?
     private var refreshTimer: Timer?
     private var tickTimer: Timer?
     private var wanted = false
@@ -66,7 +66,7 @@ final class Bridge: ObservableObject {
 
     func stop() {
         wanted = false
-        pingTimer?.invalidate(); pingTimer = nil
+        heartbeatTimer?.invalidate(); heartbeatTimer = nil
         refreshTimer?.invalidate(); refreshTimer = nil
         ws?.cancel(with: .goingAway, reason: nil); ws = nil
         session?.invalidateAndCancel(); session = nil
@@ -92,44 +92,46 @@ final class Bridge: ObservableObject {
         ws = task
         log.add("WS: dialing the Android phone (direct native client)…")
         task.resume()
-        // readyState isn't exposed pre-iOS 16.4 — probe with a ping instead.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.wanted else { return }
-            if self.ws === task { task.sendPing { err in self.onProbe(err) } }
-        }
         receiveLoop(task)
+        announce()
     }
 
-    private func onProbe(_ err: Error?) {
+    /// No open-callback exists on URLSessionWebSocketTask — announce a few
+    /// times instead (send() before the handshake is a harmless no-op error).
+    /// FIELD LAW: probes must never tear the socket down; the churn killed
+    /// call.ring events on the device. The ONLY reconnect trigger is the
+    /// receiveLoop error (a real death always surfaces there).
+    private var announceCount = 0
+    private func announce() {
+        announceCount = 0
+        announceStep()
+    }
+
+    private func announceStep() {
         guard wanted else { return }
-        if err == nil {
-            retries = 0
-            log.add("WS: open — announcing to the hub")
-            send(["t": "sync"])
-            send(["t": "contacts.list"])
-            send(["t": "call.check"])
-            startPings()
-        } else {
-            scheduleReconnect("WS not up yet (\(err!.localizedDescription))")
-        }
-    }
-
-    private func startPings() {
-        pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
-            guard let self, let task = self.ws else { return }
-            task.sendPing { [weak self] err in
-                if err != nil, self?.wanted == true {
-                    DispatchQueue.main.async {
-                        self?.log.add("WS: ping lost — reconnecting")
-                        self?.scheduleReconnect("ping timeout")
-                    }
-                }
+        announceCount += 1
+        log.add("WS: announcing to the hub (attempt \(announceCount))")
+        send(["t": "sync"])
+        send(["t": "contacts.list"])
+        send(["t": "call.check"])
+        retries = 0
+        startHeartbeat()
+        if announceCount < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.announceStep()
             }
         }
-        // periodic re-sync — the hub has no stat broadcast; battery/signal/
-        // mobile-data/hotspot chips refresh from this full bootstrap pull
-        // (same way the retired web page kept its chips fresh).
+    }
+
+    /// JSON heartbeat every 15 s — EXACTLY what the field-proven web page sent
+    /// ({t:'ping'}). Re-sync every 45 s keeps the battery/data/hotspot chips
+    /// fresh. Both ride the same socket the page survived hours on.
+    private func startHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            guard let self, self.linked else { return }
+            self.send(["t": "ping"])
+        }
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
             guard let self, self.linked else { return }
@@ -139,11 +141,11 @@ final class Bridge: ObservableObject {
 
     private func scheduleReconnect(_ why: String) {
         guard wanted else { return }
-        pingTimer?.invalidate(); pingTimer = nil
+        heartbeatTimer?.invalidate(); heartbeatTimer = nil
         refreshTimer?.invalidate(); refreshTimer = nil
         ws?.cancel(with: .goingAway, reason: nil); ws = nil
         retries += 1
-        let delay = min(15.0, pow(2.0, Double(min(retries, 4))))   // 2/4/8/15 s
+        let delay = min(8.0, pow(2.0, Double(min(retries, 3))))   // 2/4/8 s — brief flaps
         log.add("WS: retry \(retries) in \(Int(delay)) s — \(why)")
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.connect()
@@ -241,7 +243,25 @@ final class Bridge: ObservableObject {
                                         date: th["date"] as? Double ?? 0, messages: msgs))
                 }
             }
-            threads = out.sorted { $0.date > $1.date }
+            // DEDUP LAW (field: "+۹۸ و ۰۹ جدا میان"): the Android address book
+            // stores the same number as +98… and 09… — merge by last-9 digits.
+            var merged: [SBThread] = []
+            var keyIdx: [String: Int] = [:]
+            for th in out.sorted(by: { $0.date > $1.date }) {
+                let k = normalized(th.address)
+                if let i = keyIdx[k] {
+                    var m = merged[i]
+                    m.messages.append(contentsOf: th.messages)
+                    m.unread += th.unread
+                    m.date = max(m.date, th.date)
+                    m.messages.sort { $0.date < $1.date }
+                    merged[i] = m
+                } else {
+                    keyIdx[k] = merged.count
+                    merged.append(th)
+                }
+            }
+            threads = merged
             var rc: [CallRecord] = []
             if let arr = d["recents"] as? [[String: Any]] {
                 for r in arr {
@@ -268,7 +288,7 @@ final class Bridge: ObservableObject {
             let from = jstr(d, "from")
             let body = jstr(d, "body")
             let date = d["date"] as? Double ?? (Date().timeIntervalSince1970 * 1000)
-            if let i = threads.firstIndex(where: { $0.address == from }) {
+            if let i = threads.firstIndex(where: { normalized($0.address) == normalized(from) }) {
                 let id = "\(from)-\(date)-\(threads[i].messages.count)"
                 threads[i].messages.append(SBMessage(id: id, dir: "in", body: body, date: date))
                 threads[i].date = date
@@ -344,10 +364,10 @@ final class Bridge: ObservableObject {
 
     func resolveName(_ num: String) -> String? {
         guard !num.isEmpty else { return nil }
-        if let c = contacts.first(where: { $0.num == num || $0.num == normalized(num) }) {
+        if let c = contacts.first(where: { normalized($0.num) == normalized(num) }) {
             return c.name.isEmpty ? nil : c.name
         }
-        if let th = threads.first(where: { $0.address == num }), !th.name.isEmpty { return th.name }
+        if let th = threads.first(where: { normalized($0.address) == normalized(num) }), !th.name.isEmpty { return th.name }
         return nil
     }
 
