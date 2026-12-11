@@ -19,7 +19,7 @@ final class Bridge: ObservableObject {
     @Published var threads: [SBThread] = []
     @Published var recents: [CallRecord] = []
     @Published var contacts: [SBContact] = []
-    @Published var call: CallPhase = .none
+    @Published var call: CallPhase = .idle
     @Published var callMuted = false
     @Published var callSpeaker = false
     @Published var otp: OTPInfo?
@@ -296,7 +296,7 @@ final class Bridge: ObservableObject {
                 CallCenter.shared.bridgeConnected()
                 AudioEngine.shared.start()
             case "idle":
-                call = .none
+                call = .idle
                 callSeconds = 0
                 CallCenter.shared.bridgeEnded()
                 AudioEngine.shared.stop()

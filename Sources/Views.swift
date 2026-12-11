@@ -845,7 +845,7 @@ struct CallOverlayView: View {
                 .padding(.horizontal, 30)
                 Spacer()
 
-                if case .active = bridge.call, dtmfOpen {
+                if bridge.call.isOnActiveCall && dtmfOpen {
                     DTMFGrid { d in
                         bridge.sendDTMF(d)
                         lastDigit = d
@@ -860,7 +860,7 @@ struct CallOverlayView: View {
                     Spacer()
                 }
 
-                if case .ringing = bridge.call {
+                if bridge.call.isRinging {
                     // incoming — classic iOS answer/decline pair
                     HStack(spacing: 84) {
                         CircleButton(icon: "phone.down.fill", color: .red, size: 76) {
@@ -872,7 +872,7 @@ struct CallOverlayView: View {
                         }
                     }
                     .padding(.bottom, 60)
-                } else if case .active = bridge.call {
+                } else if bridge.call.isOnActiveCall {
                     // grid: mute / keypad / speaker
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 18) {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
@@ -899,7 +899,7 @@ struct CallOverlayView: View {
         switch bridge.call {
         case .ringing(let n, let nm): return nm ?? (n.isEmpty ? "Unknown" : n)
         case .active(let n, let nm, _): return nm ?? (n.isEmpty ? "Unknown" : n)
-        case .none: return ""
+        case .idle: return ""
         }
     }
 
@@ -907,7 +907,7 @@ struct CallOverlayView: View {
         switch bridge.call {
         case .ringing: return "INCOMING CALL · VIA ANDROID SIM"
         case .active: return "CONNECTED · VIA ANDROID SIM"
-        case .none: return ""
+        case .idle: return ""
         }
     }
 
@@ -918,7 +918,7 @@ struct CallOverlayView: View {
             let mm = String(format: "%02d", t / 60)
             let ss = String(format: "%02d", t % 60)
             return n.isEmpty ? "\(mm):\(ss)" : "\(n) · \(mm):\(ss)"
-        case .none: return ""
+        case .idle: return ""
         }
     }
 }
