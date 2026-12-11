@@ -49,17 +49,20 @@ final class AudioEngine: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
             log.add("AUDIO: AudioEngine.html missing from the bundle!")
             return
         }
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
+        let wv = WKWebView(frame: root.view.bounds, configuration: cfg)
         wv.navigationDelegate = self
-        wv.isOpaque = false
         wv.scrollView.isScrollEnabled = false
-        wv.backgroundColor = .clear
+        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // VISIBILITY LAW (field Dec 11: the 1×1 alpha-0.01 WebView died every
+        // ~30 s — iOS throttles a WebView it considers invisible, it stopped
+        // answering the hub's pings, the hub evicted it and every call.ring in
+        // a drop window was LOST). The page must be FULL-SCREEN and count as
+        // visible — but UNDER the native UI so the user never sees it. An
+        // occluded-but-hierarchically-visible WebView stays alive (same class
+        // of view the v1.x app kept alive for hours).
         wv.isUserInteractionEnabled = false
-        wv.alpha = 0.01
-        // Keep it INSIDE the hierarchy (a detached WebView can be suspended by
-        // iOS) but invisible and untouchable.
         if let root = AppDelegate.shared?.window?.rootViewController?.view {
-            root.addSubview(wv)
+            root.insertSubview(wv, at: 0)   // bottom of the stack — behind ALL native UI
         }
         webView = wv
         wv.loadFileURL(htmlURL, allowingReadAccessTo: htmlURL.deletingLastPathComponent())
