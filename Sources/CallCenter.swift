@@ -77,9 +77,11 @@ final class CallCenter: NSObject, CXProviderDelegate {
         update.hasVideo = false
         update.remoteHandle = CXHandle(type: .phoneNumber, value: "SIMBridge call")
         guard let u = uuid else { return }
-        provider.reportNewIncomingCall(with: u, update: update) { [weak self] _ in
-            self?.provider.reportCall(with: u, connectedAt: Date())
-        }
+        // NO completion-closure member access here: in ObjC completion closures
+        // Swift can resolve weak self to NSObject (field build 6 error law),
+        // and CXProvider has no connectedAt-only report variant anyway. The
+        // incoming card alone is the surface; endNative() (idle) closes it.
+        provider.reportNewIncomingCall(with: u, update: update) { _ in }
     }
 
     /// Bridge saw idle — the call is over.
