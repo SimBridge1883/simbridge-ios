@@ -849,6 +849,7 @@ struct MessagesView: View {
 }
 
 struct MessagesRow: View {
+    @ObservedObject var bridge = Bridge.shared
     var thread: SBThread
     var name: String
 
@@ -1477,6 +1478,8 @@ struct GridBtn: View {
 
 // MARK: - shared formatters + app info
 
+enum AppInfo { }
+
 extension DateFormatter {
     static let cachedTime: DateFormatter = {
         let f = DateFormatter()
@@ -1503,31 +1506,18 @@ extension AppInfo {
     }
 }
 
-enum AppInfo { }
-
-// MARK: - navigationDestination(item:) helper (String-optional binding)
+// MARK: - navigationDestination(item:) helper (iOS 16.0-compatible, for non-Hashable CallRecord)
 
 extension View {
+    /// `navigationDestination(item:)` for `CallRecord?`.
+    /// Implemented on top of the iOS 16.0 `navigationDestination(isPresented:)` API
+    /// because the system `item:` overload requires a Hashable payload.
     func navigationDestination(item: Binding<CallRecord?>, @ViewBuilder destination: @escaping (CallRecord) -> some View) -> some View {
-        modifier(CallDetailDestination(item: item, destination: destination))
-    }
-}
-
-private struct CallDetailDestination<D: View>: ViewModifier {
-    @Binding var item: CallRecord?
-    @ViewBuilder var destination: (CallRecord) -> D
-    @State private var active: CallRecord?
-
-    func body(content: Content) -> some View {
-        content.background(
-            NavigationLink(isDetailLink: false, isActive: Binding(
-                get: { active != nil || item != nil },
-                set: { on in if !on { item = nil; active = nil } })) {
-                destination(item ?? active ?? CallRecord(id: "x", dir: "out", number: "", missed: false, dur: "", date: 0))
-            } label: { EmptyView() }
-            .opacity(0)
-        )
-        .onChange(of: item) { v in active = v }
-        .onAppear { active = item }
+        navigationDestination(isPresented: Binding(
+            get: { item.wrappedValue != nil },
+            set: { on in if !on { item.wrappedValue = nil } }),
+            destination: {
+                if let r = item.wrappedValue { destination(r) } else { EmptyView() }
+            })
     }
 }
