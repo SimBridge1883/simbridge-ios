@@ -362,7 +362,7 @@ final class NativeLink: NSObject {
               out.int16ChannelData != nil else { return }
         var err: NSError?
         var fed = false
-        let status = upConv!.convert(to: out, error: &err, withInputFrom: { inStatus in
+        let status = upConv!.convert(to: out, error: &err, withInputFrom: { _, inStatus in
             if fed { inStatus.pointee = .noDataNow; return nil }
             fed = true
             inStatus.pointee = .haveData
@@ -372,7 +372,7 @@ final class NativeLink: NSObject {
             log.add("AUDIO: mic convert error: \(err.localizedDescription)")
             return
         }
-        guard status > .noDataNow, out.frameLength > 0,
+        guard status == .haveData, out.frameLength > 0,
               let ch = out.int16ChannelData?[0] else { return }
         let bytes = Int(out.frameLength) * 2
         let data = Data(bytes: ch, count: bytes)
