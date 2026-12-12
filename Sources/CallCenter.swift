@@ -146,13 +146,14 @@ final class CallCenter: NSObject, CXProviderDelegate {
     }
 
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
-        // The hidden AudioEngine WebView owns the real audio graph; this only
-        // marks the CallKit session active so the card shows "connected".
-        try? audioSession.setCategory(.playAndRecord, options: [.mixWithOthers, .defaultToSpeaker])
-        try? audioSession.setActive(true)
+        // OPTION-B LAW (field log 00:25:39): CallKit has ALREADY activated this
+        // session — setCategory/setActive here throws 'Session activation
+        // failed' and the mic dies. Hand the LIVE session to the native graph.
+        NativeLink.shared.callKitAudioActivated()
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
         try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+        NativeLink.shared.callKitAudioDeactivated()
     }
 }

@@ -35,6 +35,7 @@ final class NativeLink: NSObject {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var engineReady = false
+    private var callKitActive = false               // CallKit already activated the session
     private var wantUp = false                       // call audio wanted (call active)
     private var muted = false
     private var speaker = false { didSet { playGain = speaker ? 2.5 : 0.9 } }
@@ -231,12 +232,6 @@ final class NativeLink: NSObject {
         stopAudio()
     }
 
-    /// Audio-only stop (pipeline restarts keep the control leg).
-    func stopAudio() {
-        wantUp = false
-        DispatchQueue.main.async { [weak self] in self?._stopAudio() }
-    }
-
     func setMuted(_ m: Bool) {
         muted = m
     }
@@ -249,6 +244,38 @@ final class NativeLink: NSObject {
 
     // MARK: - AVAudioEngine plumbing
 
+    /// Audio-only stop (pipeline restarts keep the control leg).
+    func stopAudio() {
+        wantUp = false
+        callKitActive = false
+        DispatchQueue.main.async { [weak self] in self?._stopAudio() }
+    }
+
+    /// CallKit just activated the audio session (provider(_:didActivate:)).
+    /// FIELD LAW (log 00:25:39): do NOT setCategory/setActive here — the
+    /// system already activated it and a second activation throws
+    /// 'Session activation failed' (the mic died in the field). Just start
+    /// the graph on the live session.
+    func callKitAudioActivated() {
+        callKitActive = true
+        wantUp = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // If the user tapped 🎙 BEFORE answering (graph already running on
+            // a non-CallKit session config), CallKit's activation just
+            // reconfigured the session UNDER our engine — restart the graph
+            // so the tap formats are live on the final session.
+            if self.engineReady { self._stopAudio() }
+            self._startAudio()
+        }
+    }
+
+    /// CallKit deactivated the session (call ended) — tear the graph down.
+    func callKitAudioDeactivated() {
+        callKitActive = false
+        _stopAudio()
+    }
+
     private func startAudio() {
         DispatchQueue.main.async { [weak self] in self?._startAudio() }
     }
@@ -257,13 +284,23 @@ final class NativeLink: NSObject {
         guard !engineReady, let PCM16 else { return }
         do {
             let s = AVAudioSession.sharedInstance()
-            try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-            try s.setPreferredSampleRate(48000)
-            try s.setPreferredIOBufferDuration(0.02)
-            try s.setActive(true)
+            if callKitActive {
+                log.add("AUDIO: CallKit session live — starting the graph directly")
+            } else if s.category == .playAndRecord {
+                // Session already configured+activated (CallKit did it in the
+                // background, or an earlier start) — DO NOT touch setActive.
+                log.add("AUDIO: session already playAndRecord — graph only")
+            } else {
+                try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+                do { try s.setActive(true) } catch {
+                    // Maybe CallKit activated it in the same instant — the
+                    // session may still be usable; try the graph anyway.
+                    log.add("AUDIO: setActive failed (\(error.localizedDescription)) — trying the graph anyway")
+                }
+            }
+            engine.reset()
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: PCM16)
-            // Tap the mic IN 16 kHz Int16 mono — the engine inserts its own SRC.
             let inFmt = engine.inputNode.outputFormat(forBus: 0)
             log.add("AUDIO: input \(inFmt.sampleRate) Hz → tap 16 kHz Int16")
             engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: PCM16) { [weak self] buf, _ in
@@ -275,7 +312,16 @@ final class NativeLink: NSObject {
             engineReady = true
             log.add("AUDIO: native mic capture live + playback armed")
         } catch {
+            engineReady = false
             log.add("AUDIO: engine start failed: \(error.localizedDescription)")
+            if wantUp {
+                // One delayed retry — CallKit activation may land just after us.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, !self.engineReady, self.wantUp else { return }
+                    self.log.add("AUDIO: retrying the audio graph…")
+                    self._startAudio()
+                }
+            }
         }
     }
 
