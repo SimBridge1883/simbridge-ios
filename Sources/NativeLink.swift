@@ -100,6 +100,14 @@ final class NativeLink: NSObject {
                     }
                     self.flushPending()
                     Bridge.shared.transportUp()
+                    // PAGE-PARITY LAW (field log 02:08: the WebKit page kept the mic
+                    // capture alive across reconnects and resumed automatically).
+                    // If a call is up, re-arm the graph the moment the leg opens —
+                    // the queued far-side audio must never wait for a manual trigger.
+                    if self.wantUp && !self.engineReady {
+                        self.log.add("AUDIO: leg reopened mid-call — re-arming the graph")
+                        self.startAudio()
+                    }
                 } else {
                     self.connected = false
                     self.log.add("WS: native connect failed — retrying in 1.5 s")
@@ -223,7 +231,12 @@ final class NativeLink: NSObject {
         syncTimer?.invalidate(); syncTimer = nil
         receiveActive = false
         ws = nil
-        stopAudio()
+        // GRAPH-PERSISTENCE LAW (field 02:08: the graph died with every WS churn
+        // and the far side went silent until a manual re-tap). The WebKit page
+        // kept its capture alive across reconnects — so does the native leg:
+        // the mic tap keeps running (sends fail harmlessly on a nil socket) and
+        // the graph is re-armed on the next leg-open. Only stop()/shutdown()
+        // stop the audio.
         Bridge.shared.transportDown()
         scheduleReconnect()
     }
@@ -293,19 +306,30 @@ final class NativeLink: NSObject {
         audioQ.async { [weak self] in self?._startLocked() }
     }
 
-    /// Start the graph WITHOUT touching setActive:
-    ///  • setCategory only if it is not playAndRecord yet (safe mid-call).
-    ///  • Mic tap in the NATIVE hardware format (nil format = no exotic Int16
-    ///    tap); conversion float@hardware-rate → Int16 16k happens per buffer
-    ///    through an AVAudioConverter (the battle-tested VoIP pattern).
-    ///  • engine.start() is retried 3× — CallKit may still be activating when
-    ///    we get here, and start() fails once with "session not active".
+    /// Start the graph:
+    ///  • If CallKit activated the session (user answered on the iPhone card),
+    ///    start directly. Otherwise WE activate: setCategory + setActive(true)
+    ///    — the -10868 law (field 02:08): with the user answering on the
+    ///    ANDROID phone CallKit never activates our session, and an inactive
+    ///    session makes engine.start fail CannotDoInCurrentContext forever.
+    ///    Safe even when CallKit activates later: every session touch — ours
+    ///    and CallKit's — runs serialized on this audio queue.
+    ///  • Mic tap in the NATIVE hardware format (nil tap); conversion
+    ///    float@hardware-rate → Int16 16k via AVAudioConverter.
+    ///  • engine.start() retried 3× (0.4 s apart) + one late retry at 2.5 s.
     private func _startLocked() {
         guard !engineReady, let PCM16 else { return }
         let s = AVAudioSession.sharedInstance()
-        if s.category != .playAndRecord {
-            do { try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth]) }
-            catch { log.add("AUDIO: setCategory failed: \(error.localizedDescription)") }
+        if callKitActive {
+            log.add("AUDIO: CallKit session live — starting the graph directly")
+        } else {
+            if s.category != .playAndRecord {
+                do { try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth]) }
+                catch { log.add("AUDIO: setCategory failed: \(error.localizedDescription)") }
+            }
+            do { try s.setActive(true) } catch {
+                log.add("AUDIO: setActive failed (\(error.localizedDescription)) — trying the graph anyway")
+            }
         }
         engine.reset()
         engine.attach(player)
@@ -315,22 +339,22 @@ final class NativeLink: NSObject {
             self?.uplinkNative(buf)
         }
         tapInstalled = true
-            engine.prepare()
-            for attempt in 1...3 {
-                do {
-                    try engine.start()
-                    engineReady = true
-                    player.play()
-                    let inFmt = engine.inputNode.outputFormat(forBus: 0)
-                    log.add("AUDIO: graph RUNNING — mic \(Int(inFmt.sampleRate)) Hz (tap native, conv→16k) · playback armed")
-                    upBytes = 0; downBytes = 0
-                    meterTimer?.invalidate()
-                    meterTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
-                        guard let self, self.engineReady else { return }
-                        self.log.add("AUDIO meters: ↑mic \(self.upBytes / 1024) KB → WS · ↓WS \(self.downBytes / 1024) KB → spk")
-                    }
-                    return
-                } catch {
+        engine.prepare()
+        for attempt in 1...3 {
+            do {
+                try engine.start()
+                engineReady = true
+                player.play()
+                let inFmt = engine.inputNode.outputFormat(forBus: 0)
+                log.add("AUDIO: graph RUNNING — mic \(Int(inFmt.sampleRate)) Hz (tap native, conv→16k) · playback armed")
+                upBytes = 0; downBytes = 0
+                meterTimer?.invalidate()
+                meterTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+                    guard let self, self.engineReady else { return }
+                    self.log.add("AUDIO meters: ↑mic \(self.upBytes / 1024) KB → WS · ↓WS \(self.downBytes / 1024) KB → spk")
+                }
+                return
+            } catch {
                 log.add("AUDIO: engine.start attempt \(attempt)/3 failed: \(error.localizedDescription)")
                 if attempt < 3 {
                     let sem = DispatchSemaphore(value: 0)
@@ -339,6 +363,14 @@ final class NativeLink: NSObject {
             }
         }
         log.add("AUDIO: graph start gave up (session will be retried on the next trigger)")
+        if wantUp {
+            // One LATE retry beyond the CallKit activation window.
+            audioQ.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                guard let self, self.wantUp, !self.engineReady else { return }
+                self.log.add("AUDIO: late retry of the audio graph…")
+                self._startLocked()
+            }
+        }
     }
 
     private func _stopLocked() {
