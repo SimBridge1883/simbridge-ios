@@ -6,7 +6,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "2.0"
-    CURRENT_PROJECT_VERSION: "16"
+    CURRENT_PROJECT_VERSION: "19"
 targets:
   SIMBridge:
     type: application
@@ -19,13 +19,14 @@ targets:
       properties:
         CFBundleDisplayName: SIMBridge
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "16"
+        CFBundleVersion: "19"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIBackgroundModes:
           - audio
           - voip
+          - location
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
@@ -33,6 +34,8 @@ targets:
               - UISceneConfigurationName: Default
                 UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
         NSMicrophoneUsageDescription: "SIMBridge uses the microphone so your voice reaches calls on your Android phone."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "SIMBridge monitors the SIMBridge Bluetooth beacon on your Android phone so a fully-closed app wakes when a call or SMS arrives. Your location is never read or stored."
+        NSLocationWhenInUseUsageDescription: "SIMBridge uses location only to detect the SIMBridge Bluetooth beacon on your Android phone."
         NSLocalNetworkUsageDescription: "SIMBridge connects to the SIMBridge service on your Android phone over the local network."
         NSCameraUsageDescription: "SIMBridge scans the pairing QR code shown on your Android phone."
         NSBonjourServices:
