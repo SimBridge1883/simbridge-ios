@@ -480,6 +480,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             }
         } catch { }
     }
+
+    /// KEEPALIVE LAW (field 02:30): the looping silent player holds the session
+    /// in .playback mode and competes with the call's playAndRecord graph
+    /// (engine.start → -10868 forever). Pause during calls, resume after.
+    func setKeepalivePaused(_ paused: Bool) {
+        DispatchQueue.main.async {
+            if paused { self.keepalivePlayer?.pause() }
+            else { self.keepalivePlayer?.play() }
+        }
+    }
 }
 
 /// Root view controller: shake the phone to open the connection menu.

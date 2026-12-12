@@ -32,7 +32,7 @@ final class NativeLink: NSObject {
     private var receiveActive = false
 
     // MARK: audio state
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var engineReady = false
     private var tapInstalled = false
@@ -41,7 +41,12 @@ final class NativeLink: NSObject {
     /// ALL engine mutations run serialized here — AVAudioEngine + AVAudioSession
     /// are NOT thread-safe and CallKit activates its session on its own queue;
     /// any concurrent touch is an uncatchable ObjC exception (field crash 01:11).
-    private let audioQ = DispatchQueue(label: "sb.audio.graph")
+    /// -10868 LAW (field 02:30: engine.start failed CannotDoInCurrentContext ~20×
+    /// even with the CallKit session active): AVAudioEngine.start MUST run on the
+    /// MAIN thread under CallKit (Apple's own sample starts it inside
+    /// didActivate on main) — a background serial queue fails forever. The main
+    /// queue IS serial, so the anti-race guarantee is preserved.
+    private let audioQ = DispatchQueue.main
     private var upConv: AVAudioConverter?            // mic float(N kHz) → Int16 16 kHz
     private var upConvInFmt: AVAudioFormat?
     private var upBytes = 0                          // mic bytes sent to the Android
@@ -363,6 +368,12 @@ final class NativeLink: NSObject {
             }
         }
         log.add("AUDIO: graph start gave up (session will be retried on the next trigger)")
+        // POISONED-AU LAW: a persistent -10868 across retries means the engine's
+        // internal audio unit is stuck — rebuild a FRESH engine for the next try.
+        engine.stop()
+        engine = AVAudioEngine()
+        tapInstalled = false
+        log.add("AUDIO: engine rebuilt fresh")
         if wantUp {
             // One LATE retry beyond the CallKit activation window.
             audioQ.asyncAfter(deadline: .now() + 2.5) { [weak self] in

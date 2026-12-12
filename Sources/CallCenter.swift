@@ -149,6 +149,9 @@ final class CallCenter: NSObject, CXProviderDelegate {
         // OPTION-B LAW (field log 00:25:39): CallKit has ALREADY activated this
         // session — setCategory/setActive here throws 'Session activation
         // failed' and the mic dies. Hand the LIVE session to the native graph.
+        // KEEPALIVE LAW (field 02:30): the background keepalive player sits on
+        // a .playback session and fights playAndRecord during calls — pause it.
+        AppDelegate.shared?.setKeepalivePaused(true)
         NativeLink.shared.callKitAudioActivated()
     }
 
@@ -156,6 +159,7 @@ final class CallCenter: NSObject, CXProviderDelegate {
         // Session deactivation happens INSIDE the serialized audio queue after
         // the graph stops (NativeLink.callKitAudioDeactivated) — touching the
         // session here on CallKit's own queue raced the graph (crash law).
+        AppDelegate.shared?.setKeepalivePaused(false)
         NativeLink.shared.callKitAudioDeactivated()
     }
 }
