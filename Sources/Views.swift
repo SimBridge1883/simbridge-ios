@@ -9,30 +9,29 @@ struct RootView: View {
     @ObservedObject var bridge = Bridge.shared
     @State private var toastHold: String?
     @State private var selectedTab = 1
+    @State private var kbUp = false
 
     var body: some View {
         ZStack {
-            TabView(selection: $selectedTab) {
-                FavoritesView()
-                    .tabItem { Label("Favorites", systemImage: "star") }
-                    .tag(0)
-                RecentsView()
-                    .tabItem { Label("Recents", systemImage: "clock") }
-                    .tag(1)
-                KeypadView()
-                    .tabItem { Label("Keypad", systemImage: "circle.grid.3x3.fill") }
-                    .tag(2)
-                ContactsView()
-                    .tabItem { Label("Contacts", systemImage: "person.crop.circle") }
-                    .tag(3)
+            // ---- tab content (native bar hidden; custom floating glass bar below) ----
+            ZStack {
                 MessagesView()
-                    .tabItem { Label("Messages", systemImage: "message") }
-                    .tag(4)
+                    .opacity(selectedTab == 0 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 0)
+                RecentsView()
+                    .opacity(selectedTab == 1 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 1)
+                KeypadView()
+                    .opacity(selectedTab == 2 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 2)
+                ContactsView()
+                    .opacity(selectedTab == 3 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 3)
                 SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
-                    .tag(5)
+                    .opacity(selectedTab == 4 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 4)
             }
-            .tint(.blue)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: kbUp ? 0 : 74) }
 
             // toast — small acknowledgement chips (send/dtmf/ring/buzz)
             if let msg = bridge.toast {
@@ -43,7 +42,7 @@ struct RootView: View {
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .background(.regularMaterial, in: Capsule())
                         .shadow(radius: 8)
-                        .padding(.bottom, 60)
+                        .padding(.bottom, 96)
                 }
                 .transition(.opacity)
             }
@@ -60,10 +59,22 @@ struct RootView: View {
                     .transition(.opacity)
                     .zIndex(10)
             }
+
+            // floating glass tab bar — hidden during calls & while typing
+            if !bridge.call.isLive && !kbUp {
+                VStack {
+                    Spacer()
+                    GlassTabBar(selected: $selectedTab)
+                }
+                .transition(.opacity)
+                .zIndex(11)
+            }
         }
+        .tint(.blue)
         .animation(.easeInOut(duration: 0.2), value: bridge.toast)
         .animation(.easeInOut(duration: 0.25), value: bridge.otp?.id)
         .animation(.easeInOut(duration: 0.2), value: bridge.call.isLive)
+        .animation(.easeInOut(duration: 0.15), value: kbUp)
         .onChange(of: bridge.toast) { msg in
             guard msg != nil else { return }
             toastHold = msg
@@ -74,11 +85,60 @@ struct RootView: View {
         }
         .onChange(of: bridge.otp?.id) { _ in
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            selectedTab = 4   // jump to Messages so the thread is right there
+            selectedTab = 0   // jump to Messages so the thread is right there
             DispatchQueue.main.asyncAfter(deadline: .now() + 120) {
                 if let o = bridge.otp, Date().timeIntervalSince(o.at) > 119 { bridge.otp = nil }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            kbUp = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            kbUp = false
+        }
+    }
+}
+
+// MARK: - Floating glass tab bar (rounded capsule + translucent material)
+
+struct GlassTabBar: View {
+    @Binding var selected: Int
+
+    var body: some View {
+        HStack(spacing: 0) {
+            tabBtn(0, "message.fill", "Messages")
+            tabBtn(1, "clock.fill", "Recents")
+            tabBtn(2, "circle.grid.3x3.fill", "Keypad")
+            tabBtn(3, "person.crop.circle.fill", "Contacts")
+            tabBtn(4, "gearshape.fill", "Settings")
+        }
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        .padding(.horizontal, 16)
+    }
+
+    private func tabBtn(_ tag: Int, _ icon: String, _ label: String) -> some View {
+        Button {
+            guard selected != tag else { return }
+            selected = tag
+            UISelectionFeedbackGenerator().selectionChanged()
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 21, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 10, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .foregroundColor(selected == tag ? .blue : Color(UIColor.systemGray))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -427,6 +487,8 @@ struct KeypadView: View {
     @State private var digits = ""
     @State private var showAddContact = false
 
+    private let gridCols = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+
     private let keys: [(String, String)] = [
         ("1", ""), ("2", "ABC"), ("3", "DEF"), ("4", "GHI"), ("5", "JKL"),
         ("6", "MNO"), ("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ"), ("*", ""), ("0", "+"), ("#", "")
@@ -501,7 +563,7 @@ struct KeypadView: View {
 
                 Spacer(minLength: 0)
 
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 14) {
+                LazyVGrid(columns: gridCols, spacing: 14) {
                     ForEach(keys, id: \.0) { k in
                         Button {
                             digits += k.0
@@ -523,8 +585,8 @@ struct KeypadView: View {
 
                 Spacer(minLength: 0)
 
-                HStack {
-                    Spacer()
+                LazyVGrid(columns: gridCols, spacing: 0) {
+                    Color.clear.frame(height: 76)
                     Button {
                         let num = digits.trimmingCharacters(in: .whitespaces)
                         guard !num.isEmpty else { return }
@@ -536,18 +598,23 @@ struct KeypadView: View {
                             .frame(width: 76, height: 76)
                             .background(digits.isEmpty ? Color.green.opacity(0.4) : Color.green, in: Circle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(digits.isEmpty)
-                    Spacer()
                     if !digits.isEmpty {
                         Button {
                             digits.removeLast()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         } label: {
                             Image(systemName: "delete.left")
                                 .font(.title2).foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, height: 76)
                         }
-                        .padding(.trailing, 44)
+                        .buttonStyle(.plain)
+                    } else {
+                        Color.clear.frame(height: 76)
                     }
                 }
+                .padding(.horizontal, 34)
                 Spacer(minLength: 0)
             }
             .navigationTitle("")
@@ -580,6 +647,7 @@ struct KeypadView: View {
 
 struct ContactsView: View {
     @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var favs = FavoritesStore.shared
     @State private var search = ""
     @State private var showAdd = false
 
@@ -609,15 +677,17 @@ struct ContactsView: View {
         return buckets.keys.sorted { a, b in
             let aLatin = a.first?.isLetter == true && a.first?.isASCII == true
             let bLatin = b.first?.isLetter == true && b.first?.isASCII == true
-            if aLatin != bLatin { return aLatin }   // A–Z first, then Persian/others
+            if aLatin != bLatin { return aLatin }   // A–Z first, then Persian, then #
+            if a == "#" { return false }
+            if b == "#" { return true }
             return a < b
         }.map { Section_(letter: $0, items: buckets[$0]!) }
     }
 
     private func firstLetter(_ s: String) -> String {
-        guard let f = s.first else { return "#" }
-        let up = String(f).uppercased()
-        return (up.first?.isASCII == true && up.first?.isLetter == true) ? up : String(f)
+        guard let f = s.first, let u = String(f).uppercased().first else { return "#" }
+        if u.isLetter { return String(u).uppercased() }   // Latin + Persian letters keep their own section
+        return "#"                                        // digits & symbols share ONE "#" bucket
     }
 
     var body: some View {
@@ -625,11 +695,40 @@ struct ContactsView: View {
             ScrollViewReader { proxy in
                 List {
                     LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    if !favs.parsed.isEmpty {
+                        Section(header: Text("Favorites")
+                            .font(.title3.weight(.bold))
+                            .foregroundColor(.primary)) {
+                            ForEach(Array(favs.parsed.enumerated()), id: \.offset) { _, f in
+                                NavigationLink {
+                                    ContactDetailView(contact: SBContact(id: f.num,
+                                                                         name: f.name.isEmpty ? f.num : f.name,
+                                                                         num: f.num, label: f.label))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        AvatarView(name: f.name.isEmpty ? f.num : f.name)
+                                        Text(f.name.isEmpty ? f.num : f.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                        Spacer()
+                                        Image(systemName: "star.fill")
+                                            .font(.caption)
+                                            .foregroundColor(.yellow)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ForEach(sections, id: \.letter) { sec in
                         Section(header: Text(sec.letter)
                             .font(.title3.weight(.bold))
-                            .foregroundColor(.primary)
-                            .id("sec-\(sec.letter)")) {
+                            .foregroundColor(.primary)) {
+                            Color.clear
+                                .frame(width: 0, height: 0)
+                                .listRowInsets(EdgeInsets())
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .id("sec-\(sec.letter)")   // scroll anchor INSIDE the section (header ids are unreliable)
                             ForEach(sec.items) { c in
                                 NavigationLink {
                                     ContactDetailView(contact: c)
@@ -655,19 +754,17 @@ struct ContactsView: View {
                 .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
                             prompt: "Search")
                 .overlay(alignment: .trailing) {
-                    // Apple's A–Z index rail
-                    VStack(spacing: 2) {
-                        ForEach(sections, id: \.letter) { sec in
-                            Button {
-                                proxy.scrollTo("sec-\(sec.letter)", anchor: .top)
-                            } label: {
-                                Text(sec.letter)
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundColor(.blue)
+                    // Apple's A–Z index rail — tap or SLIDE a finger to jump sections
+                    if sections.count > 1 {
+                        IndexRail(letters: sections.map(\.letter)) { letter in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("sec-\(letter)", anchor: .top)
                             }
                         }
+                        .padding(.trailing, 3)
+                        .padding(.top, 2)
+                        .padding(.bottom, 92)   // stays above the floating glass bar
                     }
-                    .padding(.trailing, 2)
                 }
             }
             .navigationTitle("Contacts")
@@ -678,6 +775,43 @@ struct ContactsView: View {
             }
             .sheet(isPresented: $showAdd) { AddContactView(prefill: "") }
         }
+    }
+}
+
+/// Right-edge section index rail (A–Z + Persian): tap or DRAG a finger to jump.
+struct IndexRail: View {
+    let letters: [String]
+    var onPick: (String) -> Void
+    @State private var lastIdx = -1
+
+    var body: some View {
+        GeometryReader { geo in
+            let n = max(letters.count, 1)
+            VStack(spacing: 0) {
+                ForEach(letters, id: \.self) { l in
+                    Text(l)
+                        .font(.system(size: 11, weight: .semibold))
+                        .minimumScaleFactor(0.6)
+                        .lineLimit(1)
+                        .foregroundColor(.blue)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        let idx = min(n - 1, max(0, Int(g.location.y / max(geo.size.height, 1) * Double(n))))
+                        if idx != lastIdx {
+                            lastIdx = idx
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            onPick(letters[idx])
+                        }
+                    }
+                    .onEnded { _ in lastIdx = -1 }
+            )
+        }
+        .frame(width: 22)
     }
 }
 
@@ -1299,7 +1433,7 @@ struct OTPCardView: View {
                 .padding(.horizontal, 14)
             }
             .buttonStyle(.plain)
-            .padding(.bottom, 40)
+            .padding(.bottom, 94)
         }
     }
 }
