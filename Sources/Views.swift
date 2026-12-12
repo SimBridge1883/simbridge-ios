@@ -607,7 +607,7 @@ struct KeypadView: View {
                         } label: {
                             Image(systemName: "delete.left")
                                 .font(.title2).foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, height: 76)
+                                .frame(maxWidth: .infinity, minHeight: 76, maxHeight: 76)
                         }
                         .buttonStyle(.plain)
                     } else {
