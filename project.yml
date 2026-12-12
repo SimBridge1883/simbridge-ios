@@ -6,7 +6,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "2.0"
-    CURRENT_PROJECT_VERSION: "19"
+    CURRENT_PROJECT_VERSION: "20"
 targets:
   SIMBridge:
     type: application
@@ -19,7 +19,7 @@ targets:
       properties:
         CFBundleDisplayName: SIMBridge
         CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "19"
+        CFBundleVersion: "20"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
