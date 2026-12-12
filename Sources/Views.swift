@@ -1,27 +1,36 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Root
+// MARK: ============================================================
+//  ROOT — Apple-Phone-style tab bar + global overlays (OTP / call)
+// ============================================================
 
-/// The native SIMBridge app (v2.0). No web page anywhere — every screen is
-/// SwiftUI talking straight to the Android through Bridge.
 struct RootView: View {
     @ObservedObject var bridge = Bridge.shared
     @State private var toastHold: String?
+    @State private var selectedTab = 1
 
     var body: some View {
         ZStack {
-            TabView {
-                ChatsView()
-                    .tabItem { Label("Messages", systemImage: "message.fill") }
+            TabView(selection: $selectedTab) {
+                FavoritesView()
+                    .tabItem { Label("Favorites", systemImage: "star") }
+                    .tag(0)
                 RecentsView()
-                    .tabItem { Label("Recents", systemImage: "clock.fill") }
+                    .tabItem { Label("Recents", systemImage: "clock") }
+                    .tag(1)
                 KeypadView()
                     .tabItem { Label("Keypad", systemImage: "circle.grid.3x3.fill") }
+                    .tag(2)
                 ContactsView()
-                    .tabItem { Label("Contacts", systemImage: "person.2.fill") }
+                    .tabItem { Label("Contacts", systemImage: "person.crop.circle") }
+                    .tag(3)
+                MessagesView()
+                    .tabItem { Label("Messages", systemImage: "message") }
+                    .tag(4)
                 SettingsView()
-                    .tabItem { Label("Settings", systemImage: "gearshape.fill") }
+                    .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .tag(5)
             }
             .tint(.blue)
 
@@ -39,13 +48,13 @@ struct RootView: View {
                 .transition(.opacity)
             }
 
-            // OTP chip — the bank code, big and tappable (3.87 parity)
+            // OTP chip — the bank code, big and tappable
             if let otp = bridge.otp {
                 OTPCardView(otp: otp)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // full-screen call overlay (ringing / active) — replaces everything
+            // full-screen call overlay (dialing / ringing / active)
             if bridge.call.isLive {
                 CallOverlayView()
                     .transition(.opacity)
@@ -65,6 +74,7 @@ struct RootView: View {
         }
         .onChange(of: bridge.otp?.id) { _ in
             UINotificationFeedbackGenerator().notificationOccurred(.success)
+            selectedTab = 4   // jump to Messages so the thread is right there
             DispatchQueue.main.asyncAfter(deadline: .now() + 120) {
                 if let o = bridge.otp, Date().timeIntervalSince(o.at) > 119 { bridge.otp = nil }
             }
@@ -72,7 +82,7 @@ struct RootView: View {
     }
 }
 
-// MARK: - Connection banner
+// MARK: - Connection banner (kept for chat/settings contexts)
 
 struct LinkBanner: View {
     @ObservedObject var bridge = Bridge.shared
@@ -91,9 +101,701 @@ struct LinkBanner: View {
     }
 }
 
-// MARK: - Chats
+// MARK: ============================================================
+//  FAVORITES — Apple Phone tab 1 (starred contacts, quick dial)
+// ============================================================
 
-struct ChatsView: View {
+final class FavoritesStore: ObservableObject {
+    static let shared = FavoritesStore()
+    @Published var entries: [String] = []   // "num|name|label"
+    private let key = "sb_favorites"
+
+    init() {
+        entries = UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    func isFav(_ num: String) -> Bool {
+        entries.contains { $0.components(separatedBy: "|").first == num }
+    }
+
+    func toggle(_ num: String, name: String, label: String) {
+        if isFav(num) {
+            entries.removeAll { $0.components(separatedBy: "|").first == num }
+        } else {
+            entries.append([num, name, label].joined(separator: "|"))
+        }
+        UserDefaults.standard.set(entries, forKey: key)
+    }
+
+    var parsed: [(num: String, name: String, label: String)] {
+        entries.map {
+            let p = $0.components(separatedBy: "|")
+            return (p.count > 0 ? p[0] : "", p.count > 1 ? p[1] : "", p.count > 2 ? p[2] : "")
+        }
+    }
+}
+
+struct FavoritesView: View {
+    @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var favs = FavoritesStore.shared
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if favs.parsed.isEmpty {
+                    VStack(spacing: 10) {
+                        LinkBanner()
+                        Spacer()
+                        Image(systemName: "star").font(.system(size: 44)).foregroundColor(.gray.opacity(0.7))
+                        Text("No Favorites").font(.title3.weight(.semibold)).foregroundColor(.gray)
+                        Text("Tap a contact, then ★ Add to Favorites.")
+                            .font(.footnote).foregroundColor(.gray.opacity(0.8))
+                        Spacer()
+                    }
+                } else {
+                    List {
+                        LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
+                        ForEach(Array(favs.parsed.enumerated()), id: \.offset) { _, f in
+                            Button { bridge.dial(f.num) } label: {
+                                HStack(spacing: 12) {
+                                    AvatarView(name: f.name.isEmpty ? f.num : f.name)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(f.name.isEmpty ? f.num : f.name)
+                                            .font(.body.weight(.semibold)).foregroundColor(.primary)
+                                        if !f.label.isEmpty {
+                                            Text(f.label).font(.caption).foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Image(systemName: "info.circle").foregroundColor(.blue)
+                                }
+                            }
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    favs.toggle(f.num, name: f.name, label: f.label)
+                                } label: { Label("Remove from Favorites", systemImage: "star.slash") }
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Favorites")
+        }
+    }
+}
+
+// MARK: ============================================================
+//  RECENTS — Apple Phone tab 2 (All/Missed pill, search, (i) cards)
+// ============================================================
+
+struct RecentsView: View {
+    @ObservedObject var bridge = Bridge.shared
+    @State private var missedOnly = false
+    @State private var search = ""
+    @State private var detail: CallRecord?
+
+    private var filtered: [CallRecord] {
+        var list = bridge.recents
+        if missedOnly { list = list.filter { $0.missed } }
+        if !search.isEmpty {
+            let q = search.lowercased()
+            list = list.filter {
+                (bridge.resolveName($0.number) ?? "").lowercased().contains(q) || $0.number.contains(search)
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
+                ForEach(filtered) { r in
+                    RecentRow(record: r, name: bridge.resolveName(r.number)) {
+                        detail = r
+                    }
+                }
+                if filtered.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(missedOnly ? "No Missed Calls" : "No Recent Calls")
+                            .foregroundColor(.gray).padding(.top, 40)
+                    }
+                    .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search")
+            .navigationTitle("Recents")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Text("Edit").foregroundColor(.blue)   // Apple parity (visual)
+                }
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 0) {
+                        segBtn("All", active: !missedOnly) { missedOnly = false }
+                        segBtn("Missed", active: missedOnly) { missedOnly = true }
+                    }
+                    .background(.quaternary, in: Capsule())
+                }
+            }
+            .navigationDestination(item: $detail) { r in
+                CallDetailView(record: r)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func segBtn(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(active ? Color(UIColor.systemBackground) : Color.clear, in: Capsule())
+                .foregroundColor(active ? .primary : .secondary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct RecentRow: View {
+    var record: CallRecord
+    var name: String?
+    var onInfo: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AvatarView(name: name ?? record.number)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name ?? record.number)
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(record.missed ? .red : .primary)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Image(systemName: record.dir == "out" ? "arrow.up.right" : "arrow.down.left")
+                        .font(.caption2)
+                    Text(record.dir == "out" ? "Outgoing" : "Incoming")
+                    if !record.dur.isEmpty { Text("· \(record.dur)") }
+                }
+                .font(.caption)
+                .foregroundColor(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(dayLabel(record.date))
+                    .font(.callout).foregroundColor(.secondary)
+                Button(action: onInfo) {
+                    Image(systemName: "info.circle")
+                        .font(.body).foregroundColor(.blue)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // Apple behavior: tapping the row shows the info card; the (i) too.
+            onInfo()
+        }
+    }
+
+    private func dayLabel(_ ms: Double) -> String {
+        guard ms > 0 else { return "" }
+        let d = Date(timeIntervalSince1970: ms / 1000)
+        if Calendar.current.isDateInToday(d) { return DateFormatter.cachedTime.string(from: d) }
+        if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
+        return DateFormatter.cachedDay.string(from: d)
+    }
+}
+
+/// Apple-Phone-style call detail card (glass sections, callback buttons).
+struct CallDetailView: View {
+    var record: CallRecord
+    @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var favs = FavoritesStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private var number: String { record.number }
+    private var display: String { bridge.resolveName(number) ?? number }
+    private var history: [CallRecord] {
+        bridge.recents.filter { bridge.normalized($0.number) == bridge.normalized(number) }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                VStack(spacing: 10) {
+                    AvatarView(name: display)
+                        .frame(width: 72, height: 72)
+                        .font(.system(size: 30, weight: .semibold))
+                    Text(display).font(.title3.weight(.bold))
+                    Text(number).font(.callout).foregroundColor(.secondary)
+                }
+                .padding(.top, 8)
+
+                // action row
+                HStack(spacing: 22) {
+                    actionBtn("message.fill", label: "Message") {
+                        bridge.toast = "Open the Messages tab to text \(display)"
+                    }
+                    actionBtn("phone.fill", label: "Call") { bridge.dial(number) }
+                    actionBtn("video.fill", label: "Video") { bridge.dial(number) }
+                    actionBtn(favs.isFav(number) ? "star.fill" : "star", label: "Favorite") {
+                        favs.toggle(number, name: display, label: "")
+                    }
+                    .tint(favs.isFav(number) ? .yellow : .blue)
+                }
+                .padding(.vertical, 6)
+
+                // numbers / identity card
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("phone").font(.subheadline)
+                        Text("RECENT").font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                        Spacer()
+                    }
+                    .padding(12)
+                    Divider().padding(.leading, 12)
+                    HStack {
+                        Text(number).font(.body.weight(.medium))
+                        Spacer()
+                        Button { bridge.dial(number) } label: {
+                            Image(systemName: "phone.fill").foregroundColor(.blue)
+                        }
+                    }
+                    .padding(12)
+                }
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // call history for this number
+                if !history.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Call History").font(.headline).padding(12)
+                        ForEach(history) { r in
+                            Divider().padding(.leading, 12)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(r.dir == "out" ? "Outgoing Call" : (r.missed ? "Missed Call" : "Incoming Call"))
+                                        .font(.body)
+                                        .foregroundColor(r.missed ? .red : .primary)
+                                    if !r.dur.isEmpty { Text(r.dur).font(.caption).foregroundColor(.secondary) }
+                                }
+                                Spacer()
+                                Text(DateFormatter.cachedDateTime.string(from: Date(timeIntervalSince1970: r.date / 1000)))
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(12)
+                        }
+                    }
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 20)
+        }
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) { Text("Edit").foregroundColor(.blue) }
+        }
+    }
+
+    @ViewBuilder
+    private func actionBtn(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.title3)
+                Text(label).font(.caption2)
+            }
+            .frame(width: 64, height: 54)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.blue)
+    }
+}
+
+// MARK: ============================================================
+//  KEYPAD — Apple Phone tab (digits + live contact suggestions)
+// ============================================================
+
+struct KeypadView: View {
+    @ObservedObject var bridge = Bridge.shared
+    @State private var digits = ""
+    @State private var showAddContact = false
+
+    private let keys: [(String, String)] = [
+        ("1", ""), ("2", "ABC"), ("3", "DEF"), ("4", "GHI"), ("5", "JKL"),
+        ("6", "MNO"), ("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ"), ("*", ""), ("0", "+"), ("#", "")
+    ]
+
+    private var matches: [SBContact] {
+        guard !digits.isEmpty else { return [] }
+        let d = String(digits.filter { $0.isNumber })
+        var out = bridge.contacts.filter { c in
+            let n = bridge.normalized(c.num)
+            return !d.isEmpty && (n.hasSuffix(d) || n.contains(d))
+        }
+        // T9-ish name match (latin letters only)
+        let t9 = t9Digits(digits)
+        if !t9.isEmpty {
+            out += bridge.contacts.filter { c in t9Digits(c.name).hasPrefix(t9) }
+        }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.num).inserted }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 4) {
+                LinkBanner()
+                Spacer(minLength: 0)
+
+                Text(digits.isEmpty ? " " : digits)
+                    .font(.system(size: 36, weight: .light))
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .padding(.horizontal, 28)
+                    .frame(height: 56)
+
+                // Apple-style suggestion box under the digits
+                if !matches.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(matches.prefix(1)) { c in
+                            Button {
+                                digits = c.num
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "person.crop.circle").foregroundColor(.secondary)
+                                    Text(c.name.isEmpty ? c.num : c.name)
+                                        .foregroundColor(.primary).lineLimit(1)
+                                    Spacer()
+                                    Text(c.num).foregroundColor(.secondary).font(.callout)
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+                            Divider().padding(.leading, 40)
+                            HStack {
+                                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                                Text("\(max(matches.count - 1, 0)) More Result\(matches.count > 2 ? "s" : "")")
+                                    .foregroundColor(.primary).font(.body)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                            .opacity(matches.count > 1 ? 1 : 0)
+                        }
+                    }
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 24)
+                    .frame(height: matches.count > 1 ? 92 : 46)
+                } else if digits.isEmpty {
+                    Text("")
+                        .frame(height: 46)
+                } else {
+                    Text("")
+                        .frame(height: 46)
+                }
+
+                Spacer(minLength: 0)
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 14) {
+                    ForEach(keys, id: \.0) { k in
+                        Button {
+                            digits += k.0
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            VStack(spacing: 0) {
+                                Text(k.0).font(.system(size: 34, weight: .light))
+                                if !k.1.isEmpty {
+                                    Text(k.1).font(.system(size: 9, weight: .semibold)).tracking(2)
+                                } else { Text(" ").font(.system(size: 9)) }
+                            }
+                            .frame(width: 76, height: 76)
+                            .background(.quaternary, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 34)
+
+                Spacer(minLength: 0)
+
+                HStack {
+                    Spacer()
+                    Button {
+                        let num = digits.trimmingCharacters(in: .whitespaces)
+                        guard !num.isEmpty else { return }
+                        bridge.dial(num)
+                    } label: {
+                        Image(systemName: "phone.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(.white)
+                            .frame(width: 76, height: 76)
+                            .background(digits.isEmpty ? Color.green.opacity(0.4) : Color.green, in: Circle())
+                    }
+                    .disabled(digits.isEmpty)
+                    Spacer()
+                    if !digits.isEmpty {
+                        Button {
+                            digits.removeLast()
+                        } label: {
+                            Image(systemName: "delete.left")
+                                .font(.title2).foregroundColor(.secondary)
+                        }
+                        .padding(.trailing, 44)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .navigationTitle("")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showAddContact = true } label: {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                    }
+                    .disabled(digits.filter { $0.isNumber }.isEmpty)
+                }
+            }
+            .sheet(isPresented: $showAddContact) {
+                AddContactView(prefill: digits)
+            }
+        }
+    }
+
+    private func t9Digits(_ s: String) -> String {
+        let map: [Character: String] = ["a": "2", "b": "2", "c": "2", "d": "3", "e": "3", "f": "3",
+                                        "g": "4", "h": "4", "i": "4", "j": "5", "k": "5", "l": "5",
+                                        "m": "6", "n": "6", "o": "6", "p": "7", "q": "7", "r": "7", "s": "7",
+                                        "t": "8", "u": "8", "v": "8", "w": "9", "x": "9", "y": "9", "z": "9"]
+        return s.lowercased().compactMap { map[$0] }.map(String.init).joined()
+    }
+}
+
+// MARK: ============================================================
+//  CONTACTS — Apple Phone tab (sections + index rail + detail card)
+// ============================================================
+
+struct ContactsView: View {
+    @ObservedObject var bridge = Bridge.shared
+    @State private var search = ""
+    @State private var showAdd = false
+
+    private struct Section_ { let letter: String; let items: [SBContact] }
+
+    private var sections: [Section_] {
+        let q = search.lowercased()
+        var list = bridge.contacts
+        if !q.isEmpty {
+            list = list.filter {
+                $0.name.lowercased().contains(q) || $0.num.contains(search)
+            }
+        }
+        // merge duplicate names (multi-number people stay separate Apple-style rows? Apple shows one row per contact) → group by name
+        var byName: [String: SBContact] = [:]
+        var order: [String] = []
+        for c in list.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
+            let key = c.name.isEmpty ? c.num : c.name
+            if byName[key] == nil { byName[key] = c; order.append(key) }
+        }
+        var buckets: [String: [SBContact]] = [:]
+        for key in order {
+            let c = byName[key]!
+            let letter = firstLetter(key)
+            buckets[letter, default: []].append(c)
+        }
+        return buckets.keys.sorted { a, b in
+            let aLatin = a.first?.isLetter == true && a.first?.isASCII == true
+            let bLatin = b.first?.isLetter == true && b.first?.isASCII == true
+            if aLatin != bLatin { return aLatin }   // A–Z first, then Persian/others
+            return a < b
+        }.map { Section_(letter: $0, items: buckets[$0]!) }
+    }
+
+    private func firstLetter(_ s: String) -> String {
+        guard let f = s.first else { return "#" }
+        let up = String(f).uppercased()
+        return (up.first?.isASCII == true && up.first?.isLetter == true) ? up : String(f)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    ForEach(sections, id: \.letter) { sec in
+                        Section(header: Text(sec.letter)
+                            .font(.title3.weight(.bold))
+                            .foregroundColor(.primary)
+                            .id("sec-\(sec.letter)")) {
+                            ForEach(sec.items) { c in
+                                NavigationLink {
+                                    ContactDetailView(contact: c)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        AvatarView(name: c.name.isEmpty ? c.num : c.name)
+                                        Text(c.name.isEmpty ? c.num : c.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundColor(.primary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sections.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("No Contacts").foregroundColor(.gray).padding(.top, 40)
+                        }
+                        .listRowSeparator(.hidden)
+                    }
+                }
+                .listStyle(.plain)
+                .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                            prompt: "Search")
+                .overlay(alignment: .trailing) {
+                    // Apple's A–Z index rail
+                    VStack(spacing: 2) {
+                        ForEach(sections, id: \.letter) { sec in
+                            Button {
+                                proxy.scrollTo("sec-\(sec.letter)", anchor: .top)
+                            } label: {
+                                Text(sec.letter)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+            }
+            .navigationTitle("Contacts")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { showAdd = true } label: { Image(systemName: "plus") }
+                }
+            }
+            .sheet(isPresented: $showAdd) { AddContactView(prefill: "") }
+        }
+    }
+}
+
+/// Apple-Phone-style contact detail (hero + glass action cards).
+struct ContactDetailView: View {
+    var contact: SBContact
+    @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var favs = FavoritesStore.shared
+    @State private var smsText = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                VStack(spacing: 10) {
+                    AvatarView(name: contact.name.isEmpty ? contact.num : contact.name)
+                        .frame(width: 72, height: 72)
+                        .font(.system(size: 30, weight: .semibold))
+                    Text(contact.name.isEmpty ? contact.num : contact.name)
+                        .font(.title3.weight(.bold))
+                }
+                .padding(.top, 8)
+
+                HStack(spacing: 22) {
+                    detailAction("message.fill", "Message") {
+                        bridge.sendSMS(contact.num, smsText.isEmpty ? "👋" : smsText)
+                        bridge.toast = "Message sent to \(contact.name.isEmpty ? contact.num : contact.name)"
+                        smsText = ""
+                    }
+                    detailAction("phone.fill", "Call") { bridge.dial(contact.num) }
+                    detailAction("video.fill", "Video") { bridge.dial(contact.num) }
+                    detailAction("mail.fill", "Mail") { bridge.toast = "Mail is not part of SIMBridge" }
+                }
+                .padding(.vertical, 6)
+
+                // number card
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text(contact.label.isEmpty ? "phone" : contact.label).font(.subheadline)
+                        Spacer()
+                    }
+                    .padding(12)
+                    Divider().padding(.leading, 12)
+                    HStack {
+                        Text(contact.num).font(.body.weight(.medium))
+                        Spacer()
+                        Button { bridge.dial(contact.num) } label: {
+                            Image(systemName: "phone.fill").foregroundColor(.blue)
+                        }
+                    }
+                    .padding(12)
+                }
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // favorite row
+                Button {
+                    favs.toggle(contact.num, name: contact.name, label: contact.label)
+                } label: {
+                    HStack {
+                        Image(systemName: favs.isFav(contact.num) ? "star.fill" : "star")
+                            .foregroundColor(favs.isFav(contact.num) ? .yellow : .blue)
+                        Text(favs.isFav(contact.num) ? "Remove from Favorites" : "Add to Favorites")
+                            .foregroundColor(.blue)
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(.plain)
+
+                // quick SMS composer
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Send message").font(.headline)
+                    TextField("Message text", text: $smsText, axis: .vertical)
+                        .lineLimit(1...4)
+                        .padding(10)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    Button {
+                        let b = smsText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !b.isEmpty else { return }
+                        bridge.sendSMS(contact.num, b)
+                        smsText = ""
+                        bridge.toast = "Message sent"
+                    } label: {
+                        Label("Send", systemImage: "arrow.up.circle.fill")
+                            .foregroundColor(.blue)
+                    }
+                }
+                .padding(14)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 20)
+        }
+        .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func detailAction(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon).font(.title3)
+                Text(label).font(.caption2)
+            }
+            .frame(width: 64, height: 54)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.blue)
+    }
+}
+
+// MARK: ============================================================
+//  MESSAGES — Apple Messages-flavored list (avatars, swipe-call)
+// ============================================================
+
+struct MessagesView: View {
     @ObservedObject var bridge = Bridge.shared
     @State private var showNew = false
 
@@ -104,8 +806,8 @@ struct ChatsView: View {
                     VStack(spacing: 10) {
                         LinkBanner()
                         Spacer()
-                        Image(systemName: "message.fill").font(.system(size: 42)).foregroundColor(.gray)
-                        Text("No messages yet").foregroundColor(.gray)
+                        Image(systemName: "message").font(.system(size: 44)).foregroundColor(.gray.opacity(0.7))
+                        Text("No Messages").font(.title3.weight(.semibold)).foregroundColor(.gray)
                         Spacer()
                     }
                 } else {
@@ -113,7 +815,7 @@ struct ChatsView: View {
                         LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
                         ForEach(bridge.threads) { th in
                             NavigationLink(value: th.address) {
-                                ChatRow(thread: th, name: display(th))
+                                MessagesRow(thread: th, name: display(th))
                             }
                             .simultaneousGesture(TapGesture().onEnded {
                                 if let i = bridge.threads.firstIndex(where: { $0.address == th.address }) {
@@ -146,7 +848,7 @@ struct ChatsView: View {
     }
 }
 
-struct ChatRow: View {
+struct MessagesRow: View {
     var thread: SBThread
     var name: String
 
@@ -157,13 +859,11 @@ struct ChatRow: View {
                 HStack {
                     Text(name).font(.body.weight(.semibold)).lineLimit(1)
                     Spacer()
-                    Text(timeLabel(thread.date))
-                        .font(.caption2).foregroundColor(.secondary)
+                    Text(timeLabel(thread.date)).font(.caption2).foregroundColor(.secondary)
                 }
                 HStack {
                     Text(thread.messages.last?.body ?? "")
-                        .font(.subheadline).foregroundColor(.secondary)
-                        .lineLimit(1)
+                        .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
                     Spacer()
                     if thread.unread > 0 {
                         Text("\(thread.unread)")
@@ -176,14 +876,17 @@ struct ChatRow: View {
             }
         }
         .padding(.vertical, 2)
+        .swipeActions(edge: .trailing) {
+            Button { bridge.dial(thread.address) } label: { Label("Call", systemImage: "phone.fill") }
+                .tint(.green)
+        }
     }
 
     private func timeLabel(_ ms: Double) -> String {
         guard ms > 0 else { return "" }
         let d = Date(timeIntervalSince1970: ms / 1000)
-        if Calendar.current.isDateInToday(d) {
-            return DateFormatter.cachedTime.string(from: d)
-        }
+        if Calendar.current.isDateInToday(d) { return DateFormatter.cachedTime.string(from: d) }
+        if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
         return DateFormatter.cachedDay.string(from: d)
     }
 }
@@ -201,22 +904,25 @@ struct AvatarView: View {
 
     private func colorFor(_ s: String) -> Color {
         let palette: [Color] = [.blue, .orange, .green, .purple, .pink, .teal, .indigo]
-        // UNSIGNED fold: wrapping Int arithmetic can go NEGATIVE for emoji-heavy
-        // names (crash law: negative modulo → index out of range → brk 1).
         var h: UInt = 0
         for ch in s.unicodeScalars { h = (h &* 31 &+ UInt(ch.value)) }
         return palette[Int(h % UInt(palette.count))]
     }
 }
 
+// MARK: ============================================================
+//  CHAT (thread detail) — unchanged behavior, kept for parity
+// ============================================================
+
 struct ChatView: View {
     var address: String
     @ObservedObject var bridge = Bridge.shared
-    @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @FocusState private var composerFocus: Bool
 
-    var thread: SBThread? { bridge.threads.first(where: { $0.address == address }) }
+    var thread: SBThread? { bridge.threads.first(where: { normalized($0.address) == normalized(address) }) }
+
+    private func normalized(_ n: String) -> String { bridge.normalized(n) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -277,9 +983,8 @@ struct ChatView: View {
         .background(.bar)
     }
 
-    /// Outgoing messages appear instantly; sms.sent ack + the next sync confirm.
     private func appendOptimistic(_ body: String) {
-        guard let i = bridge.threads.firstIndex(where: { $0.address == address }) else { return }
+        guard let i = bridge.threads.firstIndex(where: { normalized($0.address) == normalized(address) }) else { return }
         let now = Date().timeIntervalSince1970 * 1000
         bridge.threads[i].messages.append(
             SBMessage(id: "local-\(now)", dir: "out", body: body, date: now))
@@ -343,9 +1048,7 @@ struct NewMessageView: View {
             .navigationTitle("New Message")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") { dismiss() }
-                }
+                ToolbarItem(placement: .navigationBarLeading) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Send") {
                         let t = to.trimmingCharacters(in: .whitespaces)
@@ -361,246 +1064,10 @@ struct NewMessageView: View {
     }
 }
 
-// MARK: - Recents
-
-struct RecentsView: View {
-    @ObservedObject var bridge = Bridge.shared
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if bridge.recents.isEmpty {
-                    VStack(spacing: 10) {
-                        LinkBanner()
-                        Spacer()
-                        Image(systemName: "clock.fill").font(.system(size: 42)).foregroundColor(.gray)
-                        Text("No recent calls").foregroundColor(.gray)
-                        Spacer()
-                    }
-                } else {
-                    List {
-                        LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
-                        ForEach(bridge.recents) { r in
-                            HStack(spacing: 12) {
-                                Image(systemName: icon(r))
-                                    .foregroundColor(r.missed ? .red : .green)
-                                    .frame(width: 26)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bridge.resolveName(r.number) ?? r.number)
-                                        .foregroundColor(r.missed ? .red : .primary)
-                                        .font(.body.weight(.semibold))
-                                    HStack(spacing: 6) {
-                                        Image(systemName: r.dir == "out" ? "arrow.up.right" : "arrow.down.left")
-                                            .font(.caption2)
-                                        Text(r.dir == "out" ? "Outgoing" : "Incoming")
-                                        if !r.dur.isEmpty { Text("· \(r.dur)") }
-                                    }
-                                    .font(.caption).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Text(DateFormatter.cachedDay.string(from: Date(timeIntervalSince1970: r.date / 1000)))
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
-                            .swipeActions {
-                                Button { bridge.dial(r.number) } label: {
-                                    Label("Call", systemImage: "phone.fill")
-                                }
-                                .tint(.green)
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                }
-            }
-            .navigationTitle("Recents")
-        }
-    }
-
-    private func icon(_ r: CallRecord) -> String {
-        if r.missed { return "phone.badge.xmark" }
-        return r.dir == "out" ? "phone.arrow.up.right.fill" : "phone.arrow.down.left.fill"
-    }
-}
-
-// MARK: - Keypad
-
-struct KeypadView: View {
-    @ObservedObject var bridge = Bridge.shared
-    @State private var digits = ""
-
-    private let keys: [(String, String)] = [
-        ("1", ""), ("2", "ABC"), ("3", "DEF"), ("4", "GHI"), ("5", "JKL"),
-        ("6", "MNO"), ("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ"), ("*", ""), ("0", "+"), ("#", "")
-    ]
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 4) {
-                LinkBanner()
-                Spacer(minLength: 0)
-                Text(digits.isEmpty ? " " : digits)
-                    .font(.system(size: 34, weight: .light))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-                    .padding(.horizontal, 28)
-                    .frame(height: 56)
-                if !digits.isEmpty {
-                    HStack {
-                        Spacer()
-                        Button {
-                            if !digits.isEmpty { digits.removeLast() }
-                        } label: {
-                            Image(systemName: "delete.left").font(.title3)
-                        }
-                        .padding(.trailing, 36)
-                    }
-                    .frame(height: 22)
-                } else {
-                    Text("Dial any number — it rings on your Android SIM")
-                        .font(.footnote).foregroundColor(.secondary)
-                        .frame(height: 22)
-                }
-                Spacer(minLength: 0)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 14) {
-                    ForEach(keys, id: \.0) { k in
-                        Button {
-                            digits += k.0
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        } label: {
-                            VStack(spacing: 0) {
-                                Text(k.0).font(.system(size: 32, weight: .light))
-                                if !k.1.isEmpty {
-                                    Text(k.1).font(.system(size: 9, weight: .semibold)).tracking(2)
-                                } else { Text(" ").font(.system(size: 9)) }
-                            }
-                            .frame(width: 74, height: 74)
-                            .background(.quaternary, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 36)
-                Spacer(minLength: 0)
-                HStack {
-                    Spacer()
-                    Button {
-                        let num = digits.trimmingCharacters(in: .whitespaces)
-                        guard !num.isEmpty else { return }
-                        bridge.dial(num)
-                    } label: {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 26))
-                            .foregroundColor(.white)
-                            .frame(width: 74, height: 74)
-                            .background(digits.isEmpty ? Color.green.opacity(0.4) : Color.green, in: Circle())
-                    }
-                    .disabled(digits.isEmpty)
-                    Spacer()
-                }
-                Spacer(minLength: 0)
-            }
-            .navigationTitle("")
-        }
-    }
-}
-
-// MARK: - Contacts
-
-struct ContactsView: View {
-    @ObservedObject var bridge = Bridge.shared
-    @State private var showAdd = false
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if bridge.contacts.isEmpty {
-                    VStack(spacing: 10) {
-                        LinkBanner()
-                        Spacer()
-                        Image(systemName: "person.2.fill").font(.system(size: 42)).foregroundColor(.gray)
-                        Text("No contacts on the Android").foregroundColor(.gray)
-                        Spacer()
-                    }
-                } else {
-                    List {
-                        LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
-                        ForEach(bridge.contacts.sorted { $0.name < $1.name }) { c in
-                            NavigationLink {
-                                ContactDetailView(contact: c)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    AvatarView(name: c.name.isEmpty ? c.num : c.name)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(c.name.isEmpty ? c.num : c.name).font(.body.weight(.semibold))
-                                        Text(c.num).font(.caption).foregroundColor(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                }
-            }
-            .navigationTitle("Contacts")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { showAdd = true } label: { Image(systemName: "plus") }
-                }
-            }
-            .sheet(isPresented: $showAdd) { AddContactView() }
-        }
-    }
-}
-
-struct ContactDetailView: View {
-    var contact: SBContact
-    @ObservedObject var bridge = Bridge.shared
-    @State private var smsText = ""
-
-    var body: some View {
-        Form {
-            Section {
-                HStack {
-                    Spacer()
-                    VStack(spacing: 8) {
-                        AvatarView(name: contact.name.isEmpty ? contact.num : contact.name)
-                            .frame(width: 64, height: 64)
-                        Text(contact.name.isEmpty ? contact.num : contact.name).font(.title3.weight(.semibold))
-                        Text(contact.num).font(.footnote).foregroundColor(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 6)
-            }
-            Section {
-                Button {
-                    bridge.dial(contact.num)
-                } label: {
-                    Label("Call via Android SIM", systemImage: "phone.fill").foregroundColor(.green)
-                }
-            }
-            Section("Send message") {
-                TextField("Message", text: $smsText, axis: .vertical).lineLimit(2...5)
-                Button {
-                    let b = smsText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !b.isEmpty else { return }
-                    bridge.sendSMS(contact.num, b)
-                    smsText = ""
-                    bridge.toast = "Message sent"
-                } label: {
-                    Label("Send", systemImage: "arrow.up.circle.fill").foregroundColor(.blue)
-                }
-                .disabled(smsText.isEmpty)
-            }
-        }
-        .navigationTitle("Contact")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
 struct AddContactView: View {
     @ObservedObject var bridge = Bridge.shared
     @Environment(\.dismiss) private var dismiss
+    var prefill: String = ""
     @State private var name = ""
     @State private var num = ""
 
@@ -627,11 +1094,14 @@ struct AddContactView: View {
                     .fontWeight(.semibold)
                 }
             }
+            .onAppear { if num.isEmpty && !prefill.isEmpty { num = prefill } }
         }
     }
 }
 
-// MARK: - Settings
+// MARK: ============================================================
+//  SETTINGS — native surfaces for every web-app capability
+// ============================================================
 
 struct SettingsView: View {
     @ObservedObject var bridge = Bridge.shared
@@ -640,7 +1110,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // LIVE status card (docked here since 3.85 — now native)
+                // LIVE status card (Android device)
                 Section("Android phone") {
                     HStack(spacing: 12) {
                         Image(systemName: "iphone.gen3.radiowaves.left.and.right")
@@ -664,9 +1134,9 @@ struct SettingsView: View {
                               text: bridge.status.signal >= 0 ? "\(bridge.status.signal) bars" : "—")
                     statusRow("SIM line", icon: "simcard",
                               text: bridge.status.sim.isEmpty ? "— \(bridge.status.simCount) SIM(s)" : "\(bridge.status.sim) · \(bridge.status.simCount) SIM(s)")
-                    // 3.87 parity: mobile data / hotspot switches viewable from the iPhone
                     HStack(spacing: 10) {
-                        chip("Mobile data", on: bridge.status.mobileData, onIcon: "antenna.radiowaves.left.and.right", offIcon: "antenna.radiowaves.left.and.right.slash")
+                        chip("Mobile data", on: bridge.status.mobileData,
+                             onIcon: "antenna.radiowaves.left.and.right", offIcon: "antenna.radiowaves.left.and.right.slash")
                         chip("Hotspot", on: bridge.status.hotspotOn, onIcon: "wifi", offIcon: "wifi.slash")
                         Spacer()
                     }
@@ -674,14 +1144,10 @@ struct SettingsView: View {
                 }
 
                 Section("Find my phone") {
-                    Button {
-                        bridge.ringDevice()
-                    } label: {
+                    Button { bridge.ringDevice() } label: {
                         Label("Ring my Android (even on silent)", systemImage: "bell.fill").foregroundColor(.primary)
                     }
-                    Button {
-                        bridge.buzzDevice()
-                    } label: {
+                    Button { bridge.buzzDevice() } label: {
                         Label("Buzz my Android", systemImage: "iphone.radiowaves.left.and.right").foregroundColor(.primary)
                     }
                 }
@@ -696,26 +1162,43 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Your voice: iPhone mic → Android speaker → into the call (relay — this ROM blocks the raw engine).")
                         Text("Their voice: reaches this phone ONLY while the ANDROID CALL IS ON SPEAKERPHONE — the Android's mic then hears them and streams here. Do not turn the Android speakerphone off during a call.")
-                        Text("Keep the two phones close to each other while talking.")
+                        Text("With the audio ENGINE live (ENGINE LIVE in the Android log), both directions stream directly — no speakerphone needed.")
                     }
                     .font(.caption).foregroundColor(.secondary)
                 }
 
-                Section("Wake push (no cloud)") {
+                Section("Wake beacon (when this app is fully closed)") {
+                    Button {
+                        // ONE-TAP BEACON: opens Safari on the tokenized dashboard so
+                        // the 🔔 web-push subscription is created there (Apple only
+                        // delivers web pushes to an installed Home-Screen web app —
+                        // this is the $0/no-cloud wake path).
+                        let t = bridge.token
+                        if let url = URL(string: "https://simbridge.local:8443/?t=\(t)") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("🔔 Subscribe on iPhone (one-time)", systemImage: "safari")
+                    }
+                    Text("\(bridge.status.pushStatus.isEmpty ? "—" : bridge.status.pushStatus) · \(bridge.status.pushSubs) subscriber(s)")
+                        .font(.caption).foregroundColor(.secondary)
+                    Text("iOS cannot wake a killed app by itself (no cloud = no Apple push server of our own), so this tiny Home-Screen beacon stays installed ONLY as the wake listener. You never use it as the app.")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+
+                Section("Diagnostics") {
                     Button { bridge.testPush() } label: {
                         Label("Send test notification", systemImage: "bell.badge").foregroundColor(.primary)
                     }
                     Button { bridge.testCallPush() } label: {
                         Label("Test call push", systemImage: "phone.badge.checkmark").foregroundColor(.primary)
                     }
-                    Text("\(bridge.status.pushStatus.isEmpty ? "—" : bridge.status.pushStatus) · \(bridge.status.pushSubs) subscriber(s)")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-
-                Section("Connection") {
                     Button { showLog = true } label: {
                         Label("Connection log", systemImage: "doc.text.magnifyingglass").foregroundColor(.primary)
                     }
+                }
+
+                Section {
                     Button(role: .destructive) {
                         AppDelegate.shared?.forgetFlowNative()
                     } label: {
@@ -748,8 +1231,7 @@ struct SettingsView: View {
             Text(title).font(.caption.weight(.medium))
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
-        .background(on ? Color.green.opacity(0.16) : Color.gray.opacity(0.14),
-                    in: Capsule())
+        .background(on ? Color.green.opacity(0.16) : Color.gray.opacity(0.14), in: Capsule())
         .foregroundColor(on ? .green : .secondary)
     }
 }
@@ -821,7 +1303,7 @@ struct OTPCardView: View {
     }
 }
 
-// MARK: - Call overlay (native call screen + DTMF)
+// MARK: - Call overlay (native call screen + DTMF) — unchanged behavior
 
 struct CallOverlayView: View {
     @ObservedObject var bridge = Bridge.shared
@@ -833,7 +1315,6 @@ struct CallOverlayView: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 Spacer(minLength: 20)
-                // glass who-card
                 VStack(spacing: 6) {
                     Text(bridge.call.isLive ? whoLabel() : "")
                         .font(.caption.weight(.medium)).tracking(0.8)
@@ -867,13 +1348,11 @@ struct CallOverlayView: View {
                 }
 
                 if bridge.call.isDialing {
-                    // outgoing — one red cancel; the offhook event flips to active
                     CircleButton(icon: "phone.down.fill", color: .red, size: 76) {
                         bridge.endCall()
                     }
                     .padding(.bottom, 60)
                 } else if bridge.call.isRinging {
-                    // incoming — classic iOS answer/decline pair
                     HStack(spacing: 84) {
                         CircleButton(icon: "phone.down.fill", color: .red, size: 76) {
                             bridge.endCall()
@@ -885,7 +1364,6 @@ struct CallOverlayView: View {
                     }
                     .padding(.bottom, 60)
                 } else if bridge.call.isOnActiveCall {
-                    // grid: mute / keypad / speaker
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 18) {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
                             bridge.setMute(!bridge.callMuted)
@@ -997,7 +1475,7 @@ struct GridBtn: View {
     }
 }
 
-// MARK: - shared formatters
+// MARK: - shared formatters + app info
 
 extension DateFormatter {
     static let cachedTime: DateFormatter = {
@@ -1010,6 +1488,11 @@ extension DateFormatter {
         f.dateFormat = "MMM d"
         return f
     }()
+    static let cachedDateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy/MM/dd · HH:mm"
+        return f
+    }()
 }
 
 extension AppInfo {
@@ -1020,6 +1503,31 @@ extension AppInfo {
     }
 }
 
-// MARK: - app info
-
 enum AppInfo { }
+
+// MARK: - navigationDestination(item:) helper (String-optional binding)
+
+extension View {
+    func navigationDestination(item: Binding<CallRecord?>, @ViewBuilder destination: @escaping (CallRecord) -> some View) -> some View {
+        modifier(CallDetailDestination(item: item, destination: destination))
+    }
+}
+
+private struct CallDetailDestination<D: View>: ViewModifier {
+    @Binding var item: CallRecord?
+    @ViewBuilder var destination: (CallRecord) -> D
+    @State private var active: CallRecord?
+
+    func body(content: Content) -> some View {
+        content.background(
+            NavigationLink(isDetailLink: false, isActive: Binding(
+                get: { active != nil || item != nil },
+                set: { on in if !on { item = nil; active = nil } })) {
+                destination(item ?? active ?? CallRecord(id: "x", dir: "out", number: "", missed: false, dur: "", date: 0))
+            } label: { EmptyView() }
+            .opacity(0)
+        )
+        .onChange(of: item) { v in active = v }
+        .onAppear { active = item }
+    }
+}
