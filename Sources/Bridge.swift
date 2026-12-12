@@ -230,7 +230,7 @@ final class Bridge: ObservableObject {
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 call = .active(number: num, name: resolveName(num), t: 0)
                 callSeconds = 0
-                CallCenter.shared.bridgeConnected()
+                CallCenter.shared.bridgeConnected(number: num, name: resolveName(num))
                 AudioEngine.shared.start()
             case "idle":
                 if case .dialing = call { toast = "Call failed — no answer" }
@@ -244,7 +244,7 @@ final class Bridge: ObservableObject {
             let n = jstr(d, "number")
             lastRing = n
             call = .active(number: n, name: resolveName(n), t: 0)
-            CallCenter.shared.bridgeConnected()
+            CallCenter.shared.bridgeConnected(number: n, name: resolveName(n))
             AudioEngine.shared.start()
         case "hd.state":
             hdLive = d["on"] as? Bool ?? false

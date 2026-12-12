@@ -57,25 +57,25 @@ final class CallCenter: NSObject, CXProviderDelegate {
     }
 
     /// Bridge saw offhook — the call is connected.
-    func bridgeConnected() {
+    /// - Parameters: identity for the LATE-CARD path (ring was lost, the user
+    ///   answered on the Android, and call.restore arrived with state == .none).
+    func bridgeConnected(number: String, name: String?) {
         guard state != .connected else { return }
         if state == .incoming {
             if !answerSeen { answerSeen = true; requestAnswer() }
             markConnected()
             return
         }
-        // 3.89 LATE-CARD LAW (field: the ring crossed a reconnect, the single
-        // call.ring was lost, the user answered ON THE ANDROID — the replayed
-        // call.restore then arrived with no native card at all because state
-        // was .none). Synthesize a connected-call card: report the incoming
-        // call, then immediately mark it connected so the card stays as the
-        // live-call surface. Annoying-but-correct beats silent.
+        // 3.90 LATE-CARD with real identity (field: the card said "SIMBridge
+        // call" / "Unknown" because the synthesized path had no caller info).
         uuid = UUID()
         state = .connected
         answerSeen = true
+        let display = name ?? (number.isEmpty ? "SIMBridge call" : number)
         let update = CXCallUpdate()
         update.hasVideo = false
-        update.remoteHandle = CXHandle(type: .phoneNumber, value: "SIMBridge call")
+        if let name, !name.isEmpty { update.localizedCallerName = display }
+        update.remoteHandle = CXHandle(type: .phoneNumber, value: display)
         guard let u = uuid else { return }
         // NO completion-closure member access here: in ObjC completion closures
         // Swift can resolve weak self to NSObject (field build 6 error law),
