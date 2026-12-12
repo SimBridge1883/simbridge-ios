@@ -44,6 +44,9 @@ final class NativeLink: NSObject {
     private let audioQ = DispatchQueue(label: "sb.audio.graph")
     private var upConv: AVAudioConverter?            // mic float(N kHz) → Int16 16 kHz
     private var upConvInFmt: AVAudioFormat?
+    private var upBytes = 0L                          // mic bytes sent to the Android
+    private var downBytes = 0L                        // far-side bytes received + played
+    private var meterTimer: Timer?
     private var muted = false
     private var speaker = false { didSet { playGain = speaker ? 2.5 : 0.9 } }
     private var playGain: Float = 0.9
@@ -312,16 +315,22 @@ final class NativeLink: NSObject {
             self?.uplinkNative(buf)
         }
         tapInstalled = true
-        engine.prepare()
-        for attempt in 1...3 {
-            do {
-                try engine.start()
-                engineReady = true
-                player.play()
-                let inFmt = engine.inputNode.outputFormat(forBus: 0)
-                log.add("AUDIO: graph RUNNING — mic \(Int(inFmt.sampleRate)) Hz (tap native, conv→16k) · playback armed")
-                return
-            } catch {
+            engine.prepare()
+            for attempt in 1...3 {
+                do {
+                    try engine.start()
+                    engineReady = true
+                    player.play()
+                    let inFmt = engine.inputNode.outputFormat(forBus: 0)
+                    log.add("AUDIO: graph RUNNING — mic \(Int(inFmt.sampleRate)) Hz (tap native, conv→16k) · playback armed")
+                    upBytes = 0; downBytes = 0
+                    meterTimer?.invalidate()
+                    meterTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+                        guard let self, self.engineReady else { return }
+                        self.log.add("AUDIO meters: ↑mic \(self.upBytes / 1024) KB → WS · ↓WS \(self.downBytes / 1024) KB → spk")
+                    }
+                    return
+                } catch {
                 log.add("AUDIO: engine.start attempt \(attempt)/3 failed: \(error.localizedDescription)")
                 if attempt < 3 {
                     let sem = DispatchSemaphore(value: 0)
@@ -341,6 +350,14 @@ final class NativeLink: NSObject {
         player.stop()
         engine.stop()
         engineReady = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.upBytes > 0 || self.downBytes > 0 {
+                self.log.add("AUDIO meters FINAL: ↑mic \(self.upBytes / 1024) KB · ↓WS \(self.downBytes / 1024) KB")
+            }
+            self.meterTimer?.invalidate()
+            self.meterTimer = nil
+        }
         log.add("AUDIO: graph stopped")
     }
 
@@ -376,6 +393,7 @@ final class NativeLink: NSObject {
               let ch = out.int16ChannelData?[0] else { return }
         let bytes = Int(out.frameLength) * 2
         let data = Data(bytes: ch, count: bytes)
+        upBytes += bytes
         ws?.send(.data(data)) { _ in }   // fire-and-forget like the page did
     }
 
@@ -387,6 +405,7 @@ final class NativeLink: NSObject {
               let out = AVAudioPCMBuffer(pcmFormat: PCM16, frameCapacity: AVAudioFrameCount(n)),
               let dst = out.int16ChannelData?[0] else { return }
         out.frameLength = AVAudioFrameCount(n)
+        downBytes += data.count
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let src = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
             var dcx: Float = 0
