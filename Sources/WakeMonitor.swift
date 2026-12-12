@@ -59,7 +59,7 @@ final class WakeMonitor: NSObject, CLLocationManagerDelegate {
         }
         guard !monitoring else { return }
         let region = CLBeaconRegion(
-            clBeaconIdentityConstraint: CLBeaconIdentityConstraint(uuid: UUID(uuidString: Self.beaconUUID)!),
+            beaconIdentityConstraint: CLBeaconIdentityConstraint(uuid: UUID(uuidString: Self.beaconUUID)!),
             identifier: Self.regionID)
         region.notifyOnEntry = true
         region.notifyOnExit = true
@@ -73,7 +73,7 @@ final class WakeMonitor: NSObject, CLLocationManagerDelegate {
         guard monitoring else { return }
         monitoring = false
         let region = CLBeaconRegion(
-            clBeaconIdentityConstraint: CLBeaconIdentityConstraint(uuid: UUID(uuidString: Self.beaconUUID)!),
+            beaconIdentityConstraint: CLBeaconIdentityConstraint(uuid: UUID(uuidString: Self.beaconUUID)!),
             identifier: Self.regionID)
         lm.stopMonitoring(for: region)
         log.add("WAKE: monitoring stopped")
