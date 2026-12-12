@@ -153,7 +153,9 @@ final class CallCenter: NSObject, CXProviderDelegate {
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
-        try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+        // Session deactivation happens INSIDE the serialized audio queue after
+        // the graph stops (NativeLink.callKitAudioDeactivated) — touching the
+        // session here on CallKit's own queue raced the graph (crash law).
         NativeLink.shared.callKitAudioDeactivated()
     }
 }

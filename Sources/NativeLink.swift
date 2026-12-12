@@ -35,8 +35,15 @@ final class NativeLink: NSObject {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var engineReady = false
+    private var tapInstalled = false
     private var callKitActive = false               // CallKit already activated the session
     private var wantUp = false                       // call audio wanted (call active)
+    /// ALL engine mutations run serialized here — AVAudioEngine + AVAudioSession
+    /// are NOT thread-safe and CallKit activates its session on its own queue;
+    /// any concurrent touch is an uncatchable ObjC exception (field crash 01:11).
+    private let audioQ = DispatchQueue(label: "sb.audio.graph")
+    private var upConv: AVAudioConverter?            // mic float(N kHz) → Int16 16 kHz
+    private var upConvInFmt: AVAudioFormat?
     private var muted = false
     private var speaker = false { didSet { playGain = speaker ? 2.5 : 0.9 } }
     private var playGain: Float = 0.9
@@ -242,102 +249,132 @@ final class NativeLink: NSObject {
         try? session.overrideOutputAudioPort(on ? .speaker : .none)
     }
 
-    // MARK: - AVAudioEngine plumbing
+    // MARK: - AVAudioEngine plumbing (ALL mutations serialized on audioQ)
 
     /// Audio-only stop (pipeline restarts keep the control leg).
     func stopAudio() {
         wantUp = false
         callKitActive = false
-        DispatchQueue.main.async { [weak self] in self?._stopAudio() }
+        audioQ.async { [weak self] in self?._stopLocked() }
     }
 
     /// CallKit just activated the audio session (provider(_:didActivate:)).
-    /// FIELD LAW (log 00:25:39): do NOT setCategory/setActive here — the
-    /// system already activated it and a second activation throws
-    /// 'Session activation failed' (the mic died in the field). Just start
-    /// the graph on the live session.
+    /// FIELD LAWS (logs 00:25:39 + 01:11:06):
+    ///  • NEVER setCategory/setActive here — the system already activated the
+    ///    session; a concurrent second activation is an uncatchable exception.
+    ///  • If the user tapped 🎙 BEFORE answering, the graph is already running
+    ///    on the pre-activation session — restart it on the final one.
     func callKitAudioActivated() {
         callKitActive = true
         wantUp = true
-        DispatchQueue.main.async { [weak self] in
+        audioQ.async { [weak self] in
             guard let self else { return }
-            // If the user tapped 🎙 BEFORE answering (graph already running on
-            // a non-CallKit session config), CallKit's activation just
-            // reconfigured the session UNDER our engine — restart the graph
-            // so the tap formats are live on the final session.
-            if self.engineReady { self._stopAudio() }
-            self._startAudio()
+            self.log.add("AUDIO: CallKit activated — (re)starting the graph")
+            if self.engineReady || self.tapInstalled { self._stopLocked() }
+            self._startLocked()
         }
     }
 
-    /// CallKit deactivated the session (call ended) — tear the graph down.
+    /// CallKit deactivated the session (call ended) — stop the graph, then
+    /// deactivate the session INSIDE the same serialized queue.
     func callKitAudioDeactivated() {
         callKitActive = false
-        _stopAudio()
+        audioQ.async { [weak self] in
+            guard let self else { return }
+            self._stopLocked()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func startAudio() {
-        DispatchQueue.main.async { [weak self] in self?._startAudio() }
+        audioQ.async { [weak self] in self?._startLocked() }
     }
 
-    private func _startAudio() {
+    /// Start the graph WITHOUT touching setActive:
+    ///  • setCategory only if it is not playAndRecord yet (safe mid-call).
+    ///  • Mic tap in the NATIVE hardware format (nil format = no exotic Int16
+    ///    tap); conversion float@hardware-rate → Int16 16k happens per buffer
+    ///    through an AVAudioConverter (the battle-tested VoIP pattern).
+    ///  • engine.start() is retried 3× — CallKit may still be activating when
+    ///    we get here, and start() fails once with "session not active".
+    private func _startLocked() {
         guard !engineReady, let PCM16 else { return }
-        do {
-            let s = AVAudioSession.sharedInstance()
-            if callKitActive {
-                log.add("AUDIO: CallKit session live — starting the graph directly")
-            } else if s.category == .playAndRecord {
-                // Session already configured+activated (CallKit did it in the
-                // background, or an earlier start) — DO NOT touch setActive.
-                log.add("AUDIO: session already playAndRecord — graph only")
-            } else {
-                try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-                do { try s.setActive(true) } catch {
-                    // Maybe CallKit activated it in the same instant — the
-                    // session may still be usable; try the graph anyway.
-                    log.add("AUDIO: setActive failed (\(error.localizedDescription)) — trying the graph anyway")
-                }
-            }
-            engine.reset()
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: PCM16)
-            let inFmt = engine.inputNode.outputFormat(forBus: 0)
-            log.add("AUDIO: input \(inFmt.sampleRate) Hz → tap 16 kHz Int16")
-            engine.inputNode.installTap(onBus: 0, bufferSize: 960, format: PCM16) { [weak self] buf, _ in
-                self?.uplink(buf)
-            }
-            engine.prepare()
-            try engine.start()
-            player.play()
-            engineReady = true
-            log.add("AUDIO: native mic capture live + playback armed")
-        } catch {
-            engineReady = false
-            log.add("AUDIO: engine start failed: \(error.localizedDescription)")
-            if wantUp {
-                // One delayed retry — CallKit activation may land just after us.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, !self.engineReady, self.wantUp else { return }
-                    self.log.add("AUDIO: retrying the audio graph…")
-                    self._startAudio()
+        let s = AVAudioSession.sharedInstance()
+        if s.category != .playAndRecord {
+            do { try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth]) }
+            catch { log.add("AUDIO: setCategory failed: \(error.localizedDescription)") }
+        }
+        engine.reset()
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: PCM16)
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in
+            self?.uplinkNative(buf)
+        }
+        tapInstalled = true
+        engine.prepare()
+        for attempt in 1...3 {
+            do {
+                try engine.start()
+                engineReady = true
+                player.play()
+                let inFmt = engine.inputNode.outputFormat(forBus: 0)
+                log.add("AUDIO: graph RUNNING — mic \(Int(inFmt.sampleRate)) Hz (tap native, conv→16k) · playback armed")
+                return
+            } catch {
+                log.add("AUDIO: engine.start attempt \(attempt)/3 failed: \(error.localizedDescription)")
+                if attempt < 3 {
+                    let sem = DispatchSemaphore(value: 0)
+                    _ = sem.wait(timeout: .now() + 0.4)
                 }
             }
         }
+        log.add("AUDIO: graph start gave up (session will be retried on the next trigger)")
     }
 
-    private func _stopAudio() {
-        guard engineReady else { return }
-        engineReady = false
+    private func _stopLocked() {
+        guard engineReady || tapInstalled else { return }
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         player.stop()
-        engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        log.add("AUDIO: native engine stopped")
+        engineReady = false
+        log.add("AUDIO: graph stopped")
     }
 
-    private func uplink(_ buf: AVAudioPCMBuffer) {
-        guard engineReady, !muted, buf.frameLength > 0 else { return }
-        let bytes = Int(buf.frameLength) * 2
-        guard let ch = buf.int16ChannelData?[0] else { return }
+    /// Mic tap buffer (native float format, any hardware rate/channels) →
+    /// convert → Int16 16k mono → WS binary. Runs on the REALTIME thread.
+    private func uplinkNative(_ buf: AVAudioPCMBuffer) {
+        guard engineReady, !muted, buf.frameLength > 0,
+              let PCM16 else { return }
+        if upConv == nil || upConvInFmt != buf.format {
+            guard let conv = AVAudioConverter(from: buf.format, to: PCM16) else {
+                log.add("AUDIO: cannot build mic converter")
+                return
+            }
+            upConv = conv
+            upConvInFmt = buf.format
+        }
+        let outCap = AVAudioFrameCount((Double(buf.frameLength) * PCM16.sampleRate / buf.format.sampleRate).rounded(.up)) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: PCM16, frameCapacity: outCap),
+              out.int16ChannelData != nil else { return }
+        var err: NSError?
+        var fed = false
+        let status = upConv!.convert(to: out, error: &err, withInputFrom: { inStatus in
+            if fed { inStatus.pointee = .noDataNow; return nil }
+            fed = true
+            inStatus.pointee = .haveData
+            return buf
+        })
+        if let err {
+            log.add("AUDIO: mic convert error: \(err.localizedDescription)")
+            return
+        }
+        guard status > .noDataNow, out.frameLength > 0,
+              let ch = out.int16ChannelData?[0] else { return }
+        let bytes = Int(out.frameLength) * 2
         let data = Data(bytes: ch, count: bytes)
         ws?.send(.data(data)) { _ in }   // fire-and-forget like the page did
     }
