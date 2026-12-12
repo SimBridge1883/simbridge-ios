@@ -60,8 +60,8 @@ struct RootView: View {
                     .zIndex(10)
             }
 
-            // floating glass tab bar — hidden during calls & while typing
-            if !bridge.call.isLive && !kbUp {
+            // floating glass tab bar — hidden during calls, while typing, and inside a conversation
+            if !bridge.call.isLive && !kbUp && bridge.viewedAddress.isEmpty {
                 VStack {
                     Spacer()
                     GlassTabBar(selected: $selectedTab)
@@ -75,6 +75,7 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.25), value: bridge.otp?.id)
         .animation(.easeInOut(duration: 0.2), value: bridge.call.isLive)
         .animation(.easeInOut(duration: 0.15), value: kbUp)
+        .animation(.easeInOut(duration: 0.18), value: selectedTab)   // cross-fade between tabs
         .onChange(of: bridge.toast) { msg in
             guard msg != nil else { return }
             toastHold = msg
@@ -99,10 +100,12 @@ struct RootView: View {
     }
 }
 
-// MARK: - Floating glass tab bar (rounded capsule + translucent material)
+// MARK: - Floating glass tab bar (iOS liquid-glass: translucent capsule,
+//  sliding selection pill, spring morph between tabs)
 
 struct GlassTabBar: View {
     @Binding var selected: Int
+    @Namespace private var pillNS
 
     var body: some View {
         HStack(spacing: 0) {
@@ -112,21 +115,27 @@ struct GlassTabBar: View {
             tabBtn(3, "person.crop.circle.fill", "Contacts")
             tabBtn(4, "gearshape.fill", "Settings")
         }
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .opacity(0.88)
         )
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
         .padding(.horizontal, 16)
     }
 
     private func tabBtn(_ tag: Int, _ icon: String, _ label: String) -> some View {
         Button {
             guard selected != tag else { return }
-            selected = tag
             UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                selected = tag
+            }
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: icon)
@@ -135,6 +144,15 @@ struct GlassTabBar: View {
                     .font(.system(size: 10, weight: .medium))
             }
             .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background {
+                if selected == tag {
+                    // iOS-26-style glass bubble that SLIDES between tabs
+                    Capsule()
+                        .fill(Color.white.opacity(0.13))
+                        .matchedGeometryEffect(id: "pill", in: pillNS)
+                }
+            }
             .foregroundColor(selected == tag ? .blue : Color(UIColor.systemGray))
             .contentShape(Rectangle())
         }
@@ -251,12 +269,16 @@ struct FavoritesView: View {
 
 struct RecentsView: View {
     @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var local = MsgLocalStore.shared
     @State private var missedOnly = false
     @State private var search = ""
     @State private var detail: CallRecord?
+    @State private var editMode = false
+    @State private var selected: Set<String> = []
+    @State private var showClearAll = false
 
     private var filtered: [CallRecord] {
-        var list = bridge.recents
+        var list = bridge.recents.filter { !local.hiddenRecents.contains($0.id) }
         if missedOnly { list = list.filter { $0.missed } }
         if !search.isEmpty {
             let q = search.lowercased()
@@ -272,9 +294,7 @@ struct RecentsView: View {
             List {
                 LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
                 ForEach(filtered) { r in
-                    RecentRow(record: r, name: bridge.resolveName(r.number)) {
-                        detail = r
-                    }
+                    rowView(r)
                 }
                 if filtered.isEmpty {
                     VStack(spacing: 8) {
@@ -290,7 +310,12 @@ struct RecentsView: View {
             .navigationTitle("Recents")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Text("Edit").foregroundColor(.blue)   // Apple parity (visual)
+                    Button(editMode ? "Done" : "Edit") {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            editMode.toggle()
+                            if !editMode { selected = [] }
+                        }
+                    }
                 }
                 ToolbarItem(placement: .principal) {
                     HStack(spacing: 0) {
@@ -299,11 +324,74 @@ struct RecentsView: View {
                     }
                     .background(.quaternary, in: Capsule())
                 }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if editMode {
+                        Button { showClearAll = true } label: {
+                            Text("Clear All").foregroundColor(.red)
+                        }
+                        .disabled(filtered.isEmpty)
+                    }
+                }
             }
+            .confirmationDialog("Clear All Recents?", isPresented: $showClearAll,
+                                titleVisibility: .visible) {
+                Button("Clear All", role: .destructive) {
+                    local.hideRecents(filtered.map(\.id))
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                }
+                Button("Cancel", role: .cancel) { }
+            }
+            .overlay(alignment: .bottom) {
+                if editMode {
+                    HStack {
+                        Spacer()
+                        Button {
+                            local.hideRecents(Array(selected))
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            selected = []
+                        } label: {
+                            Label("Delete", systemImage: "trash.fill")
+                                .font(.footnote.weight(.semibold))
+                                .padding(.horizontal, 16).padding(.vertical, 10)
+                                .background(.regularMaterial, in: Capsule())
+                                .shadow(radius: 6)
+                        }
+                        .buttonStyle(.plain)
+                        .tint(.red)
+                        .disabled(selected.isEmpty)
+                        .opacity(selected.isEmpty ? 0.4 : 1)
+                    }
+                    .padding(.horizontal, 22).padding(.bottom, 96)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: editMode)
+            .animation(.easeInOut(duration: 0.15), value: selected)
             .navigationDestination(item: $detail) { r in
                 CallDetailView(record: r)
             }
         }
+    }
+
+    @ViewBuilder
+    private func rowView(_ r: CallRecord) -> some View {
+        if editMode {
+            HStack(spacing: 10) {
+                SelectCircle(on: selected.contains(r.id))
+                RecentRow(record: r, name: bridge.resolveName(r.number)) {
+                    toggleSel(r.id)
+                }
+            }
+        } else {
+            RecentRow(record: r, name: bridge.resolveName(r.number)) {
+                detail = r
+            }
+        }
+    }
+
+    private func toggleSel(_ id: String) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
     @ViewBuilder
@@ -615,6 +703,7 @@ struct KeypadView: View {
                     }
                 }
                 .padding(.horizontal, 34)
+                .padding(.bottom, 58)      // keeps call/backspace clear of the floating tab bar
                 Spacer(minLength: 0)
             }
             .navigationTitle("")
@@ -925,18 +1014,84 @@ struct ContactDetailView: View {
     }
 }
 
+// MARK: - Local (sync-proof) message/recents state: pins, read flags, deletions
+
+final class MsgLocalStore: ObservableObject {
+    static let shared = MsgLocalStore()
+    @Published var pins: Set<String>          // pinned thread addresses (ordered display: pinned first)
+    @Published var forcedRead: Set<String>    // threads forced unread=0 after every sync
+    @Published var forcedUnread: Set<String>  // threads forced unread>=1 after every sync
+    @Published var hiddenThreads: Set<String> // "deleted" conversations (stay dead across syncs)
+    @Published var hiddenRecents: Set<String> // "deleted" recent-call ids (stay dead across syncs)
+
+    private init() {
+        let d = UserDefaults.standard
+        pins = Set(d.stringArray(forKey: "sb_pins") ?? [])
+        forcedRead = Set(d.stringArray(forKey: "sb_read") ?? [])
+        forcedUnread = Set(d.stringArray(forKey: "sb_unread") ?? [])
+        hiddenThreads = Set(d.stringArray(forKey: "sb_hidthr") ?? [])
+        hiddenRecents = Set(d.stringArray(forKey: "sb_hidrec") ?? [])
+    }
+
+    private func save(_ v: Set<String>, _ key: String) {
+        UserDefaults.standard.set(Array(v), forKey: key)
+    }
+    func togglePin(_ a: String) {
+        if pins.contains(a) { pins.remove(a) } else { pins.insert(a) }
+        save(pins, "sb_pins")
+    }
+    func markRead(_ a: String) { forcedRead.insert(a); forcedUnread.remove(a); save(forcedRead, "sb_read"); save(forcedUnread, "sb_unread") }
+    func markUnread(_ a: String) { forcedUnread.insert(a); forcedRead.remove(a); save(forcedRead, "sb_read"); save(forcedUnread, "sb_unread") }
+    func hideThread(_ a: String) { hiddenThreads.insert(a); save(hiddenThreads, "sb_hidthr") }
+    func hideThreads(_ s: [String]) { hiddenThreads.formUnion(s); save(hiddenThreads, "sb_hidthr") }
+    func hideRecent(_ id: String) { hiddenRecents.insert(id); save(hiddenRecents, "sb_hidrec") }
+    func hideRecents(_ s: [String]) { hiddenRecents.formUnion(s); save(hiddenRecents, "sb_hidrec") }
+}
+
+/// iOS-style selection circle (empty ring / blue check).
+struct SelectCircle: View {
+    var on: Bool
+    var body: some View {
+        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 22))
+            .foregroundColor(on ? .blue : Color(UIColor.systemGray3))
+    }
+}
+
 // MARK: ============================================================
-//  MESSAGES — Apple Messages-flavored list (avatars, swipe-call)
+//  MESSAGES — Apple Messages-flavored list (avatars, select mode,
+//  pins, read/unread, delete) — all functional on the local model
 // ============================================================
 
 struct MessagesView: View {
     @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var local = MsgLocalStore.shared
     @State private var showNew = false
+    @State private var selectMode = false
+    @State private var selected: Set<String> = []
+    @State private var showPinEditor = false
+
+    private struct Row_ { let th: SBThread; let name: String; let pinned: Bool }
+
+    private var rows: [Row_] {
+        bridge.threads
+            .filter { !local.hiddenThreads.contains($0.address) }
+            .map { th in
+                var t = th
+                if local.forcedRead.contains(t.address) { t.unread = 0 }
+                if local.forcedUnread.contains(t.address) { t.unread = max(t.unread, 1) }
+                return Row_(th: t, name: display(t), pinned: local.pins.contains(t.address))
+            }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned }   // pins on top
+                return a.th.date > b.th.date
+            }
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if bridge.threads.isEmpty {
+                if rows.isEmpty {
                     VStack(spacing: 10) {
                         LinkBanner()
                         Spacer()
@@ -947,36 +1102,191 @@ struct MessagesView: View {
                 } else {
                     List {
                         LinkBanner().listRowSeparator(.hidden).listRowBackground(Color.clear)
-                        ForEach(bridge.threads) { th in
-                            NavigationLink(value: th.address) {
-                                MessagesRow(thread: th, name: display(th))
-                            }
-                            .simultaneousGesture(TapGesture().onEnded {
-                                if let i = bridge.threads.firstIndex(where: { $0.address == th.address }) {
-                                    bridge.threads[i].unread = 0
-                                }
-                                bridge.setViewing(th.address)
-                            })
+                        ForEach(rows, id: \.th.address) { r in
+                            rowView(r)
                         }
                     }
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("Messages")
+            .navigationTitle(selectMode ? "Select Messages" : "Messages")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if selectMode {
+                        Button { exitSelect() } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.title3).foregroundColor(.blue)
+                        }
+                    } else {
+                        Button("Edit") { withAnimation(.easeInOut(duration: 0.18)) { selectMode = true } }
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showNew = true } label: { Image(systemName: "square.and.pencil") }
                 }
             }
+            .overlay(alignment: .bottom) {
+                if selectMode {
+                    HStack(spacing: 12) {
+                        if selected.isEmpty {
+                            pillBtn("Read All", icon: "envelope.open.fill", tint: .blue) {
+                                for r in rows { local.markRead(r.th.address) }
+                            }
+                        } else {
+                            pillBtn("Unread", icon: "envelope.badge.fill", tint: .blue) {
+                                for a in selected { local.markUnread(a) }
+                            }
+                        }
+                        Spacer()
+                        pillBtn("Delete", icon: "trash.fill", tint: .red) {
+                            local.hideThreads(Array(selected))
+                            selected = []
+                        }
+                        .disabled(selected.isEmpty)
+                        .opacity(selected.isEmpty ? 0.4 : 1)
+                    }
+                    .padding(.horizontal, 22).padding(.bottom, 96)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: selectMode)
+            .animation(.easeInOut(duration: 0.15), value: selected)
             .navigationDestination(for: String.self) { addr in
                 ChatView(address: addr)
             }
             .sheet(isPresented: $showNew) { NewMessageView() }
+            .sheet(isPresented: $showPinEditor) { PinEditorView() }
             .onDisappear { bridge.setViewing("") }
         }
     }
 
+    @ViewBuilder
+    private func rowView(_ r: Row_) -> some View {
+        if selectMode {
+            Button { toggleSel(r.th.address) } label: {
+                HStack(spacing: 10) {
+                    SelectCircle(on: selected.contains(r.th.address))
+                    MessagesRow(thread: r.th, name: r.name)
+                }
+            }
+            .buttonStyle(.plain)
+        } else {
+            NavigationLink(value: r.th.address) {
+                MessagesRow(thread: r.th, name: r.name)
+                    .overlay(alignment: .trailing) {
+                        if r.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                                .offset(x: -14)
+                        }
+                    }
+            }
+            .simultaneousGesture(TapGesture().onEnded {
+                local.markRead(r.th.address)
+                if let i = bridge.threads.firstIndex(where: { $0.address == r.th.address }) {
+                    bridge.threads[i].unread = 0
+                }
+                bridge.setViewing(r.th.address)
+            })
+            .contextMenu {
+                Button { local.togglePin(r.th.address) } label: {
+                    Label(r.pinned ? "Unpin" : "Pin", systemImage: "pin.fill")
+                }
+                Button { local.markUnread(r.th.address) } label: {
+                    Label("Mark as Unread", systemImage: "envelope.badge")
+                }
+                Button { local.markRead(r.th.address) } label: {
+                    Label("Mark as Read", systemImage: "envelope.open")
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        selectMode = true
+                        selected.insert(r.th.address)
+                    }
+                } label: { Label("Select Messages", systemImage: "checkmark.circle") }
+                Divider()
+                Button(role: .destructive) { local.hideThread(r.th.address) } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func toggleSel(_ a: String) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        if selected.contains(a) { selected.remove(a) } else { selected.insert(a) }
+    }
+
+    private func exitSelect() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            selectMode = false
+            selected = []
+        }
+    }
+
+    @ViewBuilder
+    private func pillBtn(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 6)
+        }
+        .buttonStyle(.plain)
+        .tint(tint)
+    }
+
     private func display(_ th: SBThread) -> String {
+        if !th.name.isEmpty { return th.name }
+        return bridge.resolveName(th.address) ?? th.address
+    }
+}
+
+/// Edit Pins — choose which conversations stay pinned on top.
+struct PinEditorView: View {
+    @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var local = MsgLocalStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private var candidates: [SBThread] {
+        bridge.threads
+            .filter { !local.hiddenThreads.contains($0.address) }
+            .sorted { $0.date > $1.date }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(candidates) { th in
+                Button {
+                    local.togglePin(th.address)
+                    UISelectionFeedbackGenerator().selectionChanged()
+                } label: {
+                    HStack(spacing: 12) {
+                        SelectCircle(on: local.pins.contains(th.address))
+                        AvatarView(name: title(th))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(title(th)).font(.body.weight(.semibold)).foregroundColor(.primary)
+                            Text(th.address).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if local.pins.contains(th.address) {
+                            Image(systemName: "pin.fill").font(.caption).foregroundColor(.orange)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            .navigationTitle("Edit Pins")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    private func title(_ th: SBThread) -> String {
         if !th.name.isEmpty { return th.name }
         return bridge.resolveName(th.address) ?? th.address
     }
