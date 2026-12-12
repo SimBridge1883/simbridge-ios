@@ -44,8 +44,8 @@ final class NativeLink: NSObject {
     private let audioQ = DispatchQueue(label: "sb.audio.graph")
     private var upConv: AVAudioConverter?            // mic float(N kHz) → Int16 16 kHz
     private var upConvInFmt: AVAudioFormat?
-    private var upBytes = 0L                          // mic bytes sent to the Android
-    private var downBytes = 0L                        // far-side bytes received + played
+    private var upBytes = 0                          // mic bytes sent to the Android
+    private var downBytes = 0                        // far-side bytes received + played
     private var meterTimer: Timer?
     private var muted = false
     private var speaker = false { didSet { playGain = speaker ? 2.5 : 0.9 } }
