@@ -1,13 +1,14 @@
 import Foundation
 import Combine
 
-/// SIMBridge state machine (v2.1) — pure parser/store over the WebKit control
-/// leg (AudioEngine.swift). FIELD LAW: no URLSessionWebSocketTask anymore —
-/// it never answered the hub's pings and died every ~30 s, losing call.ring
-/// events (no notification, no ring) and producing dial spam. The hidden
-/// WebView's socket is the proven transport; Bridge only ingests/commands.
+/// SIMBridge state machine (v2.1) — pure parser/store over the native control
+/// leg (NativeLink.swift). OPTION B (user 2026-12-12): the web app is GONE —
+/// URLSessionWebSocketTask over the local Tunnel is the transport again
+/// (paired with the 15 s app-level ping so the hub never evicts us; the old
+/// 30 s eviction law came from sockets that never pinged), and the BLE beacon
+/// (WakeMonitor.swift) wakes a killed app. Bridge only ingests/commands.
 ///
-///   SwiftUI ──▶ Bridge ──▶ AudioEngine (WebKit WS) ──▶ Tunnel ──▶ Android
+///   SwiftUI ──▶ Bridge ──▶ NativeLink (native WS) ──▶ Tunnel ──▶ Android
 final class Bridge: ObservableObject {
     static let shared = Bridge()
 
@@ -49,7 +50,7 @@ final class Bridge: ObservableObject {
 
     func start() {
         sawBootstrap = false
-        AudioEngine.shared.ensureControl()
+        NativeLink.shared.ensureControl()
     }
 
     func stop() {
@@ -61,7 +62,7 @@ final class Bridge: ObservableObject {
             self.recents = []
             self.contacts = []
         }
-        AudioEngine.shared.shutdown()
+        NativeLink.shared.shutdown()
     }
 
     // MARK: - transport up/down (reported by the WebKit page)
@@ -78,7 +79,7 @@ final class Bridge: ObservableObject {
     // MARK: - send (out through the WebKit leg)
 
     func send(_ obj: [String: Any]) {
-        AudioEngine.shared.sendJSON(obj)
+        NativeLink.shared.sendJSON(obj)
     }
 
     // MARK: - ingest (hub JSON → state)
@@ -106,18 +107,19 @@ final class Bridge: ObservableObject {
     }
     func sendSMS(_ to: String, _ body: String) { send(["t": "sms.send", "to": to, "body": body]) }
     func answer() {
-        AudioEngine.shared.start()
+        NativeLink.shared.start()
         send(["t": "call.answer"])
     }
     func endCall()                     { send(["t": "call.end"]) }
-    func setMute(_ on: Bool)           { callMuted = on; AudioEngine.shared.setMuted(on); send(["t": "call.mute", "on": on]) }
-    func setSpeaker(_ on: Bool)        { callSpeaker = on; AudioEngine.shared.setSpeaker(on); send(["t": "call.speaker", "on": on]) }
+    func setMute(_ on: Bool)           { callMuted = on; NativeLink.shared.setMuted(on); send(["t": "call.mute", "on": on]) }
+    func setSpeaker(_ on: Bool)        { callSpeaker = on; NativeLink.shared.setSpeaker(on); send(["t": "call.speaker", "on": on]) }
     func sendDTMF(_ digit: String)     { send(["t": "call.dtmf", "digit": digit]) }
     func ringDevice()                  { send(["t": "dev.ring"]) }
     func buzzDevice()                  { send(["t": "dev.vibrate"]) }
     func addContact(name: String, num: String) { send(["t": "contacts.add", "name": name, "number": num]) }
     func testPush()                    { send(["t": "push.test"]) }
     func testCallPush()                { send(["t": "push.testcall"]) }
+    func testBeacon()                  { send(["t": "beacon.test"]) }
     func setViewing(_ address: String) {
         viewedAddress = address
         send(["t": "view", "address": address])
@@ -215,7 +217,7 @@ final class Bridge: ObservableObject {
             lastRing = n
             call = .ringing(number: n, name: resolveName(n))
             CallCenter.shared.bridgeRing(number: n, name: resolveName(n))
-            AudioEngine.shared.prime()
+            NativeLink.shared.prime()
         case "call.state":
             let st = jstr(d, "state")
             let n = jstr(d, "number")
@@ -225,19 +227,19 @@ final class Bridge: ObservableObject {
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 call = .ringing(number: num, name: resolveName(num))
                 CallCenter.shared.bridgeRing(number: num, name: resolveName(num))
-                AudioEngine.shared.prime()
+                NativeLink.shared.prime()
             case "offhook":
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 call = .active(number: num, name: resolveName(num), t: 0)
                 callSeconds = 0
                 CallCenter.shared.bridgeConnected(number: num, name: resolveName(num))
-                AudioEngine.shared.start()
+                NativeLink.shared.start()
             case "idle":
                 if case .dialing = call { toast = "Call failed — no answer" }
                 call = .idle
                 callSeconds = 0
                 CallCenter.shared.bridgeEnded()
-                AudioEngine.shared.stop()
+                NativeLink.shared.stop()
             default: break
             }
         case "call.restore":
@@ -245,7 +247,7 @@ final class Bridge: ObservableObject {
             lastRing = n
             call = .active(number: n, name: resolveName(n), t: 0)
             CallCenter.shared.bridgeConnected(number: n, name: resolveName(n))
-            AudioEngine.shared.start()
+            NativeLink.shared.start()
         case "hd.state":
             hdLive = d["on"] as? Bool ?? false
         case "dtmf.ack":
@@ -254,6 +256,8 @@ final class Bridge: ObservableObject {
             toast = (d["ok"] as? Bool ?? false) ? "Android is ringing 🔔" : "Ring failed"
         case "dev.vibrate.ack":
             toast = (d["ok"] as? Bool ?? false) ? "Android buzzed 📳" : "Buzz failed"
+        case "beacon.test.ack":
+            toast = "Wake beacon fired ✅ — check the iPhone wakes"
         case "contacts.added":
             toast = (d["ok"] as? Bool ?? false) ? "Contact saved" : "Contact add failed"
         case "log":

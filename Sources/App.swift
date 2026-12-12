@@ -81,6 +81,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         startKeepalive()
 
+        // OPTION B: BLE beacon wake — a killed app relaunched by the Android
+        // iBeacon arrives with the .location key and NO UI scene; connect the
+        // native leg immediately (headless — NativeLink needs no window).
+        if launchOptions?[.location] != nil {
+            log("LAUNCH: woken by location (Android beacon) — headless connect")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.wakePipeline()
+            }
+        }
+        WakeMonitor.shared.startIfAuthorized()
+
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             if case .failed = self.state { self.startPipeline() }
@@ -155,9 +166,22 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
     }
 
+    /// BLE-beacon wake entry: the app was relaunched in the background by the
+    /// Android beacon (possibly headless — no scene/window). Restart the
+    /// connection pipeline; NativeLink + Tunnel need no UI.
+    func wakePipeline() {
+        let t = (UserDefaults.standard.string(forKey: "sb_token") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { log("WAKE: no token — nothing to wake"); return }
+        if case .ready = state {
+            Bridge.shared.start()
+        } else {
+            startPipeline()
+        }
+    }
+
     func startPipeline() {
         CallCenter.shared.endNativeIfAny()
-        AudioEngine.shared.stop()
+        NativeLink.shared.stopAudio()
         Discovery.shared.stop()
         Tunnel.shared.stop()
         Tunnel.shared.forwardEndpoint = nil
@@ -237,7 +261,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         showNativeUI()
         Bridge.shared.start()
         // pre-warm the hidden audio engine so accept-to-hear stays short
-        AudioEngine.shared.prime()
+        NativeLink.shared.prime()
     }
 
     // MARK: - native UI swap

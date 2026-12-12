@@ -1612,31 +1612,23 @@ struct SettingsView: View {
                     .font(.caption).foregroundColor(.secondary)
                 }
 
-                Section("Wake beacon (when this app is fully closed)") {
-                    Button {
-                        // ONE-TAP BEACON: opens Safari on the tokenized dashboard so
-                        // the 🔔 web-push subscription is created there (Apple only
-                        // delivers web pushes to an installed Home-Screen web app —
-                        // this is the $0/no-cloud wake path).
-                        let t = bridge.token
-                        if let url = URL(string: "https://simbridge.local:8443/?t=\(t)") {
-                            UIApplication.shared.open(url)
-                        }
-                    } label: {
-                        Label("🔔 Subscribe on iPhone (one-time)", systemImage: "safari")
+                Section("Wake (Bluetooth beacon — no web app)") {
+                    Button { WakeMonitor.shared.requestEnable() } label: {
+                        Label("Enable wake (Allow Always when asked)", systemImage: "dot.radiowaves.left.and.right")
+                            .foregroundColor(.primary)
                     }
-                    Text("\(bridge.status.pushStatus.isEmpty ? "—" : bridge.status.pushStatus) · \(bridge.status.pushSubs) subscriber(s)")
+                    Text(WakeMonitor.shared.statusText)
                         .font(.caption).foregroundColor(.secondary)
-                    Text("iOS cannot wake a killed app by itself (no cloud = no Apple push server of our own), so this tiny Home-Screen beacon stays installed ONLY as the wake listener. You never use it as the app.")
+                    Button { bridge.testBeacon() } label: {
+                        Label("Test wake beacon", systemImage: "wave.3.right").foregroundColor(.primary)
+                    }
+                    Text("When this app is fully closed, the Android rings a silent Bluetooth beacon for 30 s — iOS relaunches the app and the call / SMS still arrives. No web app, no cloud, $0.")
                         .font(.caption2).foregroundColor(.secondary)
                 }
 
                 Section("Diagnostics") {
-                    Button { bridge.testPush() } label: {
-                        Label("Send test notification", systemImage: "bell.badge").foregroundColor(.primary)
-                    }
-                    Button { bridge.testCallPush() } label: {
-                        Label("Test call push", systemImage: "phone.badge.checkmark").foregroundColor(.primary)
+                    Button { bridge.testBeacon() } label: {
+                        Label("Fire the Android wake beacon now", systemImage: "dot.radiowaves.right").foregroundColor(.primary)
                     }
                     Button { showLog = true } label: {
                         Label("Connection log", systemImage: "doc.text.magnifyingglass").foregroundColor(.primary)
@@ -1804,7 +1796,7 @@ struct CallOverlayView: View {
                         }
                         CircleButton(icon: "phone.fill", color: .green, size: 76) {
                             bridge.answer()
-                            AudioEngine.shared.start()
+                            NativeLink.shared.start()
                         }
                     }
                     .padding(.bottom, 60)
