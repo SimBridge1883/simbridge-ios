@@ -570,7 +570,7 @@ struct KeypadView: View {
                                         "g": "4", "h": "4", "i": "4", "j": "5", "k": "5", "l": "5",
                                         "m": "6", "n": "6", "o": "6", "p": "7", "q": "7", "r": "7", "s": "7",
                                         "t": "8", "u": "8", "v": "8", "w": "9", "x": "9", "y": "9", "z": "9"]
-        return s.lowercased().compactMap { map[$0] }.map(String.init).joined()
+        return s.lowercased().compactMap { map[$0] }.joined()
     }
 }
 
