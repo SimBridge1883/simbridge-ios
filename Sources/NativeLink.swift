@@ -440,8 +440,30 @@ final class NativeLink: NSObject {
         ws?.send(.data(data)) { _ in }   // fire-and-forget like the page did
     }
 
+    /// Downlink: engine frames (641 B = 1 marker byte 0x01 + 640 B PCM16 16k) or
+    /// walkie-relay chunks (raw PCM16) → DC-block + gain → schedule.
+    /// MARKER LAW (AdbEngine.kt: "byte0 = 1 (HD marker) + 640 B"): playing a
+    /// 641-byte frame as raw Int16 shifts every following sample by one byte —
+    /// the far side came through as noise/silence. Strip the markers first.
+    private func demark(_ data: Data) -> Data {
+        if data.count % 2 == 1 { return data.dropFirst() }              // single odd (marked) frame
+        if data.count >= 641, data.count % 641 == 0, data.first == 1 {  // coalesced marked frames
+            var ok = true
+            var i = 0
+            while i < data.count { if data[data.startIndex + i] != 1 { ok = false; break }; i += 641 }
+            if ok {
+                var out = Data(capacity: data.count - data.count / 641)
+                var j = 0
+                while j < data.count { out.append(data[(data.startIndex + j + 1)..<(data.startIndex + j + 641)]); j += 641 }
+                return out
+            }
+        }
+        return data
+    }
+
     /// Downlink: PCM16 16k → DC-block + speaker gain (2.5/0.9, page parity) → schedule.
-    private func play(_ data: Data) {
+    private func play(_ data0: Data) {
+        let data = demark(data0)
         guard engineReady, let PCM16 else { return }
         let n = data.count / 2
         guard n > 0,
