@@ -214,7 +214,11 @@ final class NativeLink: NSObject {
                 case .string(let text):
                     DispatchQueue.main.async { Bridge.shared.ingest(text) }
                 case .data(let data):
-                    self.play(data)
+                    // CRASH LAW (field .ips build 29): play() ran on the WS
+                    // delegate queue, OFF the serialized audio queue — and its
+                    // Int16 conversion traps (brk 1) when the limiter's output
+                    // exceeds ±1.0 (÷ tanhf(1.1) ≈ ×1.25!). Marshal to audioQ.
+                    self.audioQ.async { self.play(data) }
                 @unknown default:
                     break
                 }
@@ -487,7 +491,12 @@ final class NativeLink: NSObject {
                 var y = (x - dcx) * playGain
                 // soft limiter — loudness without hard-clip crackle
                 y = tanhf(y * 1.1) / tanhf(1.1)
-                dst[i] = Int16(y < 0 ? y * 32768 : y * 32767)
+                // CRASH LAW (field .ips build 29, EXC_BREAKPOINT in play()):
+                // Int16(Float) TRAPS on overflow — and ÷tanhf(1.1) lets y reach
+                // ±1.25, so Int16(y*32768) = ±40k → brk 1 mid-call. Hard-clamp
+                // BEFORE the conversion; the limiter still shapes loudness.
+                y = max(-0.999, min(0.999, y))
+                dst[i] = Int16(y * 32767)
             }
         }
         player.scheduleBuffer(out)

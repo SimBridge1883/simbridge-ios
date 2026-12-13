@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 import UIKit
 
 // MARK: ============================================================
@@ -27,9 +29,12 @@ struct RootView: View {
                 ContactsView()
                     .opacity(selectedTab == 3 ? 1 : 0)
                     .allowsHitTesting(selectedTab == 3)
-                SettingsView()
+                FilesTabView()
                     .opacity(selectedTab == 4 ? 1 : 0)
                     .allowsHitTesting(selectedTab == 4)
+                SettingsView()
+                    .opacity(selectedTab == 5 ? 1 : 0)
+                    .allowsHitTesting(selectedTab == 5)
             }
             .safeAreaInset(edge: .bottom) { Color.clear.frame(height: kbUp ? 0 : 74) }
 
@@ -113,7 +118,8 @@ struct GlassTabBar: View {
             tabBtn(1, "clock.fill", "Recents")
             tabBtn(2, "circle.grid.3x3.fill", "Keypad")
             tabBtn(3, "person.crop.circle.fill", "Contacts")
-            tabBtn(4, "gearshape.fill", "Settings")
+            tabBtn(4, "folder.fill", "Files")
+            tabBtn(5, "gearshape.fill", "Settings")
         }
         .padding(.vertical, 10)
         .background(
@@ -1367,7 +1373,7 @@ struct ChatView: View {
     var address: String
     @ObservedObject var bridge = Bridge.shared
     @ObservedObject var local = MsgLocalStore.shared
-    @State private var draft = ""
+            @State private var draft = ""
     @FocusState private var composerFocus: Bool
 
     var thread: SBThread? { bridge.threads.first(where: { normalized($0.address) == normalized(address) }) }
@@ -1982,4 +1988,483 @@ extension View {
                 if let r = item.wrappedValue { destination(r) } else { EmptyView() }
             })
     }
+}
+
+// MARK: - BUILD-31 Files tab — EXACT twinimy dashboard design (colored category
+// tiles + Phone Storage + "Send to Android Phone" send tiles), plus the
+// BUILD-30 device-to-device transfer engine UI (progress rows).
+// Remote browsing hits the Android's existing endpoints THROUGH THE LOCAL
+// TUNNEL (plain HTTP, no TLS pain): files.list / file.thumb / file.get /
+// files.browse — token-gated, identical to the 3.77 web app.
+
+private struct CatMeta: Identifiable {
+    let kind: String; let title: String; let color: Color; let icon: String
+    var id: String { kind }
+}
+
+private extension Color {
+    init(hex: UInt32) {
+        self.init(red: Double((hex >> 16) & 0xFF) / 255.0,
+                  green: Double((hex >> 8) & 0xFF) / 255.0,
+                  blue: Double(hex & 0xFF) / 255.0)
+    }
+}
+
+private let TWINIMY_CATS: [CatMeta] = [
+    .init(kind: "photos",    title: "Photos",     color: Color(hex: 0xE8A33D), icon: "photo.on.rectangle"),
+    .init(kind: "videos",    title: "Videos",     color: Color(hex: 0xE5535F), icon: "video.fill"),
+    .init(kind: "documents", title: "Documents",  color: Color(hex: 0x4285F4), icon: "doc.text.fill"),
+    .init(kind: "audio",     title: "Audio",      color: Color(hex: 0xB84FD1), icon: "music.note"),
+    .init(kind: "downloads", title: "Downloads",  color: Color(hex: 0x43B06A), icon: "arrow.down.circle.fill"),
+    .init(kind: "recent",    title: "Recent",     color: Color(hex: 0x38B9C2), icon: "clock.fill"),
+    .init(kind: "archives",  title: "Archives",   color: Color(hex: 0x9C7B5B), icon: "archivebox.fill"),
+    .init(kind: "apps",      title: "Apps (APK)", color: Color(hex: 0x5B67E8), icon: "square.and.arrow.down.on.square.fill")
+]
+
+private struct RemoteFile: Identifiable {
+    let id: Int64
+    let name: String
+    let mime: String
+    let size: Int64
+    let date: Int64
+    let dur: Int64
+    let kind: String   // "" for browse rows
+    var isImage: Bool { mime.hasPrefix("image/") }
+    var isVideo: Bool { mime.hasPrefix("video/") }
+}
+
+struct FilesTabView: View {
+    @ObservedObject var bridge = Bridge.shared
+    // dashboard | category listing | phone-storage browse — the web app's filesView states
+    @State private var cat: CatMeta?
+    @State private var browsing = false
+    @State private var browsePath: [String] = []
+    @State private var items: [RemoteFile] = []
+    @State private var folders: [String] = []
+    @State private var loading = false
+    @State private var noAccess = false
+    @State private var loadErr = ""
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showFiles = false
+    @State private var shareURL: URL?
+    @State private var busyFile = ""
+
+    private var dimmed: Bool { !bridge.linked }
+
+    var body: some View {
+        Group {
+            if let c = cat {
+                listPane(title: c.title, back: { cat = nil })
+            } else if browsing {
+                listPane(title: "Phone Storage", back: {
+                    if !browsePath.isEmpty { browsePath.removeLast(); loadBrowse() } else { browsing = false }
+                })
+            } else {
+                dashboard
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .onChange(of: photoItem) { item in
+            guard let item else { return }
+            photoItem = nil
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self) else {
+                    bridge.toast = "Cannot load photo"; return
+                }
+                let ct = item.supportedContentTypes.first
+                let mime = ct?.preferredMIMEType ?? "image/jpeg"
+                var ext = ct?.preferredFilenameExtension ?? ""
+                if ext.isEmpty { ext = mime.contains("png") ? "png" : mime.contains("mp4") ? "mp4" : "jpg" }
+                bridge.sendMediaData(data, name: "IMG_\(Int(Date().timeIntervalSince1970)).\(ext)",
+                                     mime: mime, localPath: nil, preview: mime.hasPrefix("image/") ? data : nil)
+            }
+        }
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowMultiple: false) { res in
+            if case .success(let url) = res { bridge.sendFileURL(url) }
+        }
+        .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { it in
+            ActivityShareSheet(items: [it.url])
+        }
+    }
+
+    // ---------------- dashboard (twinimy tiles) ----------------
+
+    private var dashboard: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
+                    ForEach(TWINIMY_CATS) { c in
+                        Button {
+                            guard !dimmed else { return }
+                            cat = c
+                            load(c.kind)
+                        } label: {
+                            tile(color: c.color, icon: c.icon, title: c.title)
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(dimmed ? 0.42 : 1)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.top, 12)
+
+                Button {
+                    guard !dimmed else { return }
+                    browsing = true; browsePath = []
+                    loadBrowse()
+                } label: {
+                    HStack(spacing: 10) {
+                        tileIcon(color: Color(hex: 0x8B5CF6), icon: "iphone.gen3.radiowaves.left.and.right")
+                        Text("Phone Storage").font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+                        Spacer()
+                        Text("›").font(.system(size: 17)).foregroundColor(Color(hex: 0x5B5B60))
+                    }
+                    .padding(11)
+                    .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+                .opacity(dimmed ? 0.42 : 1)
+                .padding(.horizontal, 14).padding(.top, 9)
+
+                Text("Open a file to preview it here; it is copied to this iPhone only when you save it.")
+                    .font(.system(size: 12.5)).foregroundColor(Color(hex: 0x8E8E93))
+                    .multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                    .padding(.horizontal, 22).padding(.top, 10)
+
+                Text("Send to Android Phone")
+                    .font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.top, 12)
+
+                HStack(spacing: 10) {
+                    PhotosPicker(selection: $photoItem, matching: .any(of: [.images, .videos])) {
+                        sendTile(icon: "photo.on.rectangle", label: Text("Photos\n& Videos").font(.system(size: 13, weight: .semibold)))
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(dimmed ? 0.42 : 1)
+                    .disabled(dimmed)
+
+                    Button {
+                        guard !dimmed else { return }
+                        showFiles = true
+                    } label: {
+                        sendTile(icon: "doc.text.fill", label: Text("Files").font(.system(size: 13, weight: .semibold)))
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(dimmed ? 0.42 : 1)
+                    .disabled(dimmed)
+                }
+                .padding(.horizontal, 14).padding(.top, 8)
+
+                Text("They are saved in Download › SIMBridge on the Android phone, and show in its gallery and file apps.")
+                    .font(.system(size: 12.5)).foregroundColor(Color(hex: 0x8E8E93))
+                    .multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                    .padding(.horizontal, 22).padding(.top, 10)
+
+                if !bridge.media.isEmpty {
+                    Text("Transfers")
+                        .font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+                        .padding(.horizontal, 16).padding(.top, 14)
+                    VStack(spacing: 6) {
+                        ForEach(bridge.media) { m in TransferRow(media: m) }
+                    }
+                    .padding(.horizontal, 14).padding(.top, 6)
+                }
+                Spacer(minLength: 90)
+            }
+        }
+    }
+
+    private func tile(color: Color, icon: String, title: String) -> some View {
+        HStack(spacing: 10) {
+            tileIcon(color: color, icon: icon)
+            Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
+            Spacer(minLength: 0)
+        }
+        .padding(11)
+        .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func tileIcon(color: Color, icon: String) -> some View {
+        RoundedRectangle(cornerRadius: 12)
+            .fill(color)
+            .frame(width: 42, height: 42)
+            .overlay(Image(systemName: icon).font(.system(size: 18)).foregroundColor(.white))
+    }
+
+    private func sendTile(icon: String, label: Text) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: icon)
+                .font(.system(size: 22))
+                .foregroundColor(Color(hex: 0xA78BFA))
+            label.foregroundColor(.white)
+            Spacer()
+            Image(systemName: "arrow.up.circle")
+                .font(.system(size: 20))
+                .foregroundColor(Color(hex: 0xA78BFA))
+        }
+        .padding(11)
+        .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    // ---------------- listing panes (category + storage browse) ----------------
+
+    private func listPane(title: String, back: @escaping () -> Void) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { back() } label: {
+                    Text("‹ Back").font(.system(size: 16)).foregroundColor(.blue)
+                }
+                Spacer()
+                Text(title).font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
+                Spacer()
+                Color.clear.frame(width: 46, height: 1)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+
+            if !browsePath.isEmpty {
+                Text(browsePath.joined(separator: " › "))
+                    .font(.system(size: 11)).foregroundColor(Color(hex: 0x8E8E93))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.bottom, 6)
+            }
+
+            if noAccess {
+                Spacer()
+                Text("This needs \"All files access\" for SIMBridge on the Android phone (Settings → Apps → SIMBridge → Permissions).")
+                    .font(.system(size: 13)).foregroundColor(Color(hex: 0x8E8E93))
+                    .multilineTextAlignment(.center).padding(.horizontal, 30)
+                Spacer()
+            } else if loading {
+                Spacer(); ProgressView().tint(.white); Spacer()
+            } else if !loadErr.isEmpty {
+                Spacer()
+                Text(loadErr).font(.system(size: 13)).foregroundColor(Color(hex: 0x8E8E93))
+                    .multilineTextAlignment(.center).padding(.horizontal, 30)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(folders, id: \.self) { f in
+                            Button {
+                                browsePath.append(f)
+                                loadBrowse()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "folder.fill").foregroundColor(Color(hex: 0x5B67E8))
+                                    Text(f).foregroundColor(.white).font(.system(size: 14)).lineLimit(1)
+                                    Spacer()
+                                }.padding(.vertical, 9).padding(.horizontal, 14)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(items) { f in
+                            FileRow(file: f, busy: busyFile == f.name) {
+                                open(f)
+                            }
+                        }
+                        if folders.isEmpty && items.isEmpty {
+                            Text("Empty.").foregroundColor(Color(hex: 0x8E8E93)).font(.system(size: 13))
+                                .padding(.top, 24)
+                        }
+                    }
+                }
+            }
+            Spacer(minLength: 84)
+        }
+    }
+
+    private func open(_ f: RemoteFile) {
+        guard !dimmed, busyFile.isEmpty else { return }
+        busyFile = f.name
+        let q = f.kind.isEmpty
+            ? "" // browse downloads are not wired in 3.77 either without All-Files ids
+            : "&kind=\(f.kind)&id=\(f.id)"
+        guard !q.isEmpty else { busyFile = ""; return }
+        var comps = URLComponents(string: "http://127.0.0.1:8443/file.get")!
+        comps.queryItems = [URLQueryItem(name: "t", value: bridge.token),
+                            URLQueryItem(name: "kind", value: f.kind),
+                            URLQueryItem(name: "id", value: String(f.id))]
+        let task = URLSession.shared.downloadTask(with: comps.url!) { url, resp, _ in
+            defer { DispatchQueue.main.async { busyFile = "" } }
+            guard let url, let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                DispatchQueue.main.async { bridge.toast = "Download failed" }
+                return
+            }
+            let dir = FileManager.default.temporaryDirectory
+            let out = dir.appendingPathComponent(f.name)
+            try? FileManager.default.removeItem(at: out)
+            try? FileManager.default.moveItem(at: url, to: out)
+            DispatchQueue.main.async { shareURL = out }
+        }
+        task.resume()
+    }
+
+    // ---------------- network (plain HTTP through the local Tunnel) ----------------
+
+    private func load(_ kind: String) {
+        loading = true; noAccess = false; loadErr = ""; items = []; folders = []
+        var comps = URLComponents(string: "http://127.0.0.1:8443/files.list")!
+        comps.queryItems = [URLQueryItem(name: "t", value: bridge.token),
+                            URLQueryItem(name: "kind", value: kind)]
+        fetch(comps.url!) { json in
+            guard let json else {
+                loading = false
+                loadErr = "Not connected to the Android — wait for the green bar."
+                return
+            }
+            loading = false
+            if json["access"] as? Bool != true { noAccess = true; return }
+            let arr = json["items"] as? [[String: Any]] ?? []
+            items = arr.map {
+                RemoteFile(id: ($0["id"] as? NSNumber)?.int64Value ?? 0,
+                           name: $0["name"] as? String ?? "?",
+                           mime: $0["mime"] as? String ?? "",
+                           size: ($0["size"] as? NSNumber)?.int64Value ?? 0,
+                           date: ($0["date"] as? NSNumber)?.int64Value ?? 0,
+                           dur: ($0["dur"] as? NSNumber)?.int64Value ?? 0,
+                           kind: kind)
+            }
+        }
+    }
+
+    private func loadBrowse() {
+        loading = true; noAccess = false; loadErr = ""; items = []; folders = []
+        var comps = URLComponents(string: "http://127.0.0.1:8443/files.browse")!
+        comps.queryItems = [URLQueryItem(name: "t", value: bridge.token),
+                            URLQueryItem(name: "path", value: browsePath.joined(separator: "/"))]
+        fetch(comps.url!) { json in
+            guard let json else {
+                loading = false
+                loadErr = "Not connected to the Android — wait for the green bar."
+                return
+            }
+            loading = false
+            if json["access"] as? Bool != true { noAccess = true; return }
+            folders = json["folders"] as? [String] ?? []
+            let arr = json["files"] as? [[String: Any]] ?? []
+            items = arr.map {
+                RemoteFile(id: ($0["id"] as? NSNumber)?.int64Value ?? 0,
+                           name: $0["name"] as? String ?? "?",
+                           mime: $0["mime"] as? String ?? "",
+                           size: ($0["size"] as? NSNumber)?.int64Value ?? 0,
+                           date: ($0["date"] as? NSNumber)?.int64Value ?? 0,
+                           dur: ($0["dur"] as? NSNumber)?.int64Value ?? 0,
+                           kind: "")
+            }
+        }
+    }
+
+    private func fetch(_ url: URL, done: @escaping ([String: Any]?) -> Void) {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            guard let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                DispatchQueue.main.async { done(nil) }
+                return
+            }
+            DispatchQueue.main.async { done(j) }
+        }.resume()
+    }
+}
+
+/// One listing row (twinimy frow): thumbnail if media, name + size · date.
+struct FileRow: View {
+    let file: RemoteFile
+    let busy: Bool
+    let action: () -> Void
+    @State private var thumb: UIImage?
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if file.isImage || file.isVideo {
+                    Group {
+                        if let thumb { Image(uiImage: thumb).resizable().scaledToFill() }
+                        else { Color(hex: 0x2C2C2E) }
+                    }
+                    .frame(width: 44, height: 44).clipped().cornerRadius(8)
+                } else {
+                    Image(systemName: "doc.fill")
+                        .font(.system(size: 18)).foregroundColor(Color(hex: 0x8E8E93))
+                        .frame(width: 44, height: 44)
+                        .background(Color(hex: 0x2C2C2E)).cornerRadius(8)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file.name).foregroundColor(.white).font(.system(size: 14)).lineLimit(1)
+                    Text("\(fmtSize(file.size))\(file.dur > 0 ? " · \(fmtDur(file.dur))" : "")\(file.date > 0 ? " · " + fmtDate(file.date) : "")")
+                        .foregroundColor(Color(hex: 0x8E8E93)).font(.system(size: 12))
+                }
+                Spacer()
+                if busy { ProgressView().tint(.white) }
+            }
+            .padding(.vertical, 7).padding(.horizontal, 14)
+        }
+        .buttonStyle(.plain)
+        .onAppear { loadThumb() }
+    }
+
+    private func loadThumb() {
+        guard thumb == nil, file.kind == "photos" || file.kind == "videos" || file.kind == "docs" || file.kind == "recent" || file.kind == "downloads" || file.kind == "documents",
+              file.isImage || file.isVideo else { return }
+        var comps = URLComponents(string: "http://127.0.0.1:8443/file.thumb")!
+        comps.queryItems = [URLQueryItem(name: "t", value: Bridge.shared.token),
+                            URLQueryItem(name: "kind", value: file.kind),
+                            URLQueryItem(name: "id", value: String(file.id))]
+        URLSession.shared.dataTask(with: comps.url!) { data, resp, _ in
+            guard let data, let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let img = UIImage(data: data) else { return }
+            DispatchQueue.main.async { thumb = img }
+        }.resume()
+    }
+
+    private func fmtSize(_ b: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+    }
+    private func fmtDur(_ ms: Int64) -> String {
+        let s = Int(ms / 1000)
+        return "\(s / 60):\(String(format: "%02d", s % 60))"
+    }
+    private func fmtDate(_ ts: Int64) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f.string(from: Date(timeIntervalSince1970: Double(ts)))
+    }
+}
+
+/// Transfer engine row (BUILD-30) — outgoing/incoming progress in the Files tab.
+struct TransferRow: View {
+    @ObservedObject var media: SBMedia
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: media.outgoing ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                .foregroundColor(media.outgoing ? .blue : .green)
+                .font(.system(size: 22))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(media.name).foregroundColor(.white).font(.system(size: 14)).lineLimit(1)
+                Text("\(ByteCountFormatter.string(fromByteCount: Int64(media.size), countStyle: .file)) · \(media.failed ? "Failed" : media.progress < 1 ? "Sending…" : "Done")")
+                    .foregroundColor(Color(hex: 0x8E8E93)).font(.system(size: 12))
+                if media.progress < 1 && !media.failed {
+                    ProgressView(value: media.progress).tint(.blue)
+                }
+            }
+            Spacer()
+        }
+        .padding(10)
+        .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 14))
+        .opacity(media.failed ? 0.55 : 1)
+    }
+}
+
+private struct ShareItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+/// Light wrapper: the standard share sheet (Save Image, Files, AirDrop…).
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }

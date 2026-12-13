@@ -29,6 +29,9 @@ final class Bridge: ObservableObject {
     @Published var hdLive = false
     @Published var callSeconds = 0
     @Published var viewedAddress: String = ""
+    // BUILD-30 MEDIA: device-to-device file/photo transfer over the LAN bridge
+    // (NOT SMS — plain files across the WS link, $0, no cloud).
+    @Published var media: [SBMedia] = []
 
     private var sawBootstrap = false
     private var lastRing: String?
@@ -95,6 +98,182 @@ final class Bridge: ObservableObject {
                                             content: content, trigger: nil)
             UNUserNotificationCenter.current().add(req)
             self.log.add("NOTIF: missed call banner (\(content.body))")
+        }
+    }
+
+    // MARK: - BUILD-30 media transfer (iPhone ⇄ Android, LAN, $0)
+    // Wire: file.begin {id,name,mime,size} → file.chunk {id,i,b64} → file.end|file.abort {id}.
+    // Voice-first: the chunk pump slows to 4 chunk/s while a call is live.
+
+    static let mediaCap = 50 * 1024 * 1024
+
+    private var fileRx: [String: (name: String, mime: String, size: Int, data: Data)] = [:]
+
+    private func entry(_ id: String) -> SBMedia? { media.first(where: { $0.id == id }) }
+
+    private func mediaIn(_ d: [String: Any]) {
+        let id = jstr(d, "id")
+        let name = (jstr(d, "name") as NSString).lastPathComponent
+        let mime = jstr(d, "mime")
+        let size = d["size"] as? Int ?? 0
+        guard !id.isEmpty, !name.isEmpty, size <= Bridge.mediaCap else {
+            log.add("MEDIA: rejected incoming \(name.isEmpty ? id : name) (cap or bad header)")
+            send(["t": "file.abort", "id": id])
+            return
+        }
+        fileRx[id] = (name, mime, size, Data())
+        DispatchQueue.main.async {
+            let m = SBMedia(id: id, name: name, mime: mime, size: size, outgoing: false)
+            m.progress = 0
+            self.media.insert(m, at: 0)
+        }
+        log.add("MEDIA: incoming \(name) (\(size / 1024) KB)")
+    }
+
+    private func mediaChunk(_ d: [String: Any]) {
+        let id = jstr(d, "id")
+        guard var s = fileRx[id], let b64 = d["b64"] as? String,
+              let raw = Data(base64Encoded: b64), s.data.count + raw.count <= Bridge.mediaCap else {
+            if fileRx[id] == nil { log.add("MEDIA: chunk for unknown id — ignored") }
+            return
+        }
+        s.data.append(raw)
+        fileRx[id] = s
+        let p = s.size > 0 ? Double(s.data.count) / Double(s.size) : 0
+        DispatchQueue.main.async {
+            self.entry(id)?.progress = min(0.99, p)
+        }
+    }
+
+    private func mediaEnd(_ d: [String: Any]) {
+        let id = jstr(d, "id")
+        guard let s = fileRx.removeValue(forKey: id) else { return }
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SIMBridge", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = Int(Date().timeIntervalSince1970 * 1000) % 10000000
+        let safe = "\(stamp)-\(s.name)"
+        let url = dir.appendingPathComponent(safe)
+        try? s.data.write(to: url)
+        DispatchQueue.main.async {
+            if let m = self.entry(id) {
+                m.localPath = url.path
+                m.progress = 1
+            }
+            self.toast = "Received \(s.name)"
+        }
+        log.add("MEDIA: saved \(safe) (\(s.data.count / 1024) KB)")
+        // Beacon-wake path: app may be headless — banner it.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if UIApplication.shared.applicationState != .active {
+                let content = UNMutableNotificationContent()
+                content.title = "File received"
+                content.body = s.name
+                content.sound = .default
+                let req = UNNotificationRequest(identifier: "file-\(id)", content: content, trigger: nil)
+                UNUserNotificationCenter.current().add(req)
+            }
+        }
+    }
+
+    private func mediaAbort(_ d: [String: Any]) {
+        let id = jstr(d, "id")
+        fileRx.removeValue(forKey: id)
+        DispatchQueue.main.async {
+            if let m = self.entry(id) { m.failed = true }
+        }
+        log.add("MEDIA: transfer aborted (\(id))")
+    }
+
+    // MARK: sending
+
+    /// PhotosPicker item (bytes already loaded). Preview thumbnails ride along.
+    func sendMediaData(_ data: Data, name: String, mime: String, localPath: String?, preview: Data?) {
+        guard data.count > 0, data.count <= Bridge.mediaCap else { toast = "File too large (max 50 MB)"; return }
+        guard connected else { toast = "Not connected"; return }
+        let id = UUID().uuidString
+        DispatchQueue.main.async {
+            let m = SBMedia(id: id, name: name, mime: mime, size: data.count, outgoing: true)
+            m.localPath = localPath
+            m.preview = preview
+            m.progress = 0
+            self.media.insert(m, at: 0)
+        }
+        send(["t": "file.begin", "id": id, "name": name, "mime": mime, "size": data.count])
+        log.add("MEDIA: sending \(name) (\(data.count / 1024) KB)")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.pumpFile(id: id, data: data)
+        }
+    }
+
+    /// Any file from the Files picker (security-scoped URL).
+    func sendFileURL(_ url: URL) {
+        let secured = url.startAccessingSecurityScopedResource()
+        defer { if secured { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { toast = "Cannot read file"; return }
+        let mime = mimeFor(url.lastPathComponent)
+        sendMediaData(data, name: url.lastPathComponent, mime: mime,
+                      localPath: url.path, preview: mime.hasPrefix("image/") ? data : nil)
+    }
+
+    private func pumpFile(id: String, data: Data) {
+        let chunkSize = 192 * 1024
+        var offset = 0
+        var i = 0
+        var lastTick = Date()
+        while offset < data.count {
+            if !connected { break }   // transport died — abort below
+            let end = min(offset + chunkSize, data.count)
+            let sub = data.subdata(in: offset..<end)
+            send(["t": "file.chunk", "id": id, "i": i, "b64": sub.base64EncodedString()])
+            offset = end
+            i += 1
+            // VOICE-FIRST LAW: while a call is live, throttle hard so file
+            // chunks never compete with the 20 ms audio frames.
+            let busy = call.isOnActiveCall
+            Thread.sleep(forTimeInterval: busy ? 0.25 : 0.02)
+            if Date().timeIntervalSince(lastTick) > 0.3 {
+                lastTick = Date()
+                let p = Double(offset) / Double(max(1, data.count))
+                DispatchQueue.main.async { self.entry(id)?.progress = min(0.99, p) }
+            }
+        }
+        let done = offset >= data.count && connected
+        if done {
+            send(["t": "file.end", "id": id])
+            log.add("MEDIA: sent \(i) chunks ✓")
+        } else {
+            send(["t": "file.abort", "id": id])
+            log.add("MEDIA: send aborted (transport)")
+        }
+        DispatchQueue.main.async {
+            if let m = self.entry(id) {
+                m.progress = done ? 1 : 0
+                m.failed = !done
+            }
+        }
+    }
+
+    private func mimeFor(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic", "heif": return "image/heic"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "wav": return "audio/wav"
+        case "pdf": return "application/pdf"
+        case "txt": return "text/plain"
+        case "zip": return "application/zip"
+        case "doc", "docx": return "application/msword"
+        case "xls", "xlsx": return "application/vnd.ms-excel"
+        default: return "application/octet-stream"
         }
     }
     private var tickTimer: Timer?
@@ -288,13 +467,30 @@ final class Bridge: ObservableObject {
                 log.add("OTP: \(otpCode) from \(from) — card shown")
             }
             notifySMS(from: from, body: body)
+        case "file.begin":
+            mediaIn(d)
+        case "file.chunk":
+            mediaChunk(d)
+        case "file.end":
+            mediaEnd(d)
+        case "file.abort":
+            mediaAbort(d)
         case "sms.sent":
             toast = (d["ok"] as? Bool ?? false) ? "Message sent" : "Send failed"
         case "call.ring":
             let n = jstr(d, "number")
-            lastRing = n
-            call = .ringing(number: n, name: resolveName(n))
-            CallCenter.shared.bridgeRing(number: n, name: resolveName(n))
+            lastRing = n.isEmpty ? lastRing : n
+            if ownDial {
+                // DIAL-ECHO LAW part 2 (field: iPhone card raised while dialing
+                // OUT). MIUI reports CALL_STATE_RINGING for outgoing dials too,
+                // and the Android RING FALLBACK then broadcasts a `call.ring`
+                // (different type than `call.state ringing`!) — never raise a
+                // CallKit call while our own dial is in flight.
+                log.add("CALL: own-dial call.ring — CallKit ring suppressed")
+            } else {
+                call = .ringing(number: n, name: resolveName(n))
+                CallCenter.shared.bridgeRing(number: n, name: resolveName(n))
+            }
             NativeLink.shared.prime()
         case "call.state":
             let st = jstr(d, "state")
@@ -386,5 +582,35 @@ final class Bridge: ObservableObject {
 
     func normalized(_ num: String) -> String {
         String(num.filter { $0.isNumber }.suffix(10))
+    }
+}
+
+// MARK: - BUILD-30 media entry (device-to-device transfer list row)
+final class SBMedia: Identifiable {
+    let id: String
+    var name: String
+    var mime: String
+    var size: Int
+    var ts: Date
+    var outgoing: Bool
+    var localPath: String?
+    var preview: Data?
+    var progress: Double = 1.0
+    var failed = false
+
+    var isImage: Bool {
+        if mime.hasPrefix("image/") { return true }
+        return ["jpg", "jpeg", "png", "gif", "webp", "heic", "bmp"]
+            .contains((name as NSString).pathExtension.lowercased())
+    }
+    var isVideo: Bool { mime.hasPrefix("video/") }
+
+    init(id: String, name: String, mime: String, size: Int, outgoing: Bool) {
+        self.id = id
+        self.name = name
+        self.mime = mime
+        self.size = size
+        self.ts = Date()
+        self.outgoing = outgoing
     }
 }
