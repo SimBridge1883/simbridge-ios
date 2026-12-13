@@ -291,8 +291,17 @@ final class NativeLink: NSObject {
         wantUp = true
         audioQ.async { [weak self] in
             guard let self else { return }
-            self.log.add("AUDIO: CallKit activated — (re)starting the graph")
-            if self.engineReady || self.tapInstalled { self._stopLocked() }
+            // SPEED LAW (field: answer→voice felt slow; the log showed a full
+            // stop+restart of a HEALTHY graph on didActivate). If the graph is
+            // already running (we self-activated on answer), DON'T restart —
+            // just adopt the CallKit activation. The tap converter rebuilds
+            // itself if the hardware format changed.
+            if self.engineReady {
+                self.log.add("AUDIO: CallKit activated — graph already RUNNING, adopted (no restart)")
+                return
+            }
+            self.log.add("AUDIO: CallKit activated — starting the graph")
+            if self.tapInstalled { self._stopLocked() }
             self._startLocked()
         }
     }

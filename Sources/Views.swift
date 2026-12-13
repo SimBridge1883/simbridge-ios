@@ -1161,7 +1161,10 @@ struct MessagesView: View {
             }
             .sheet(isPresented: $showNew) { NewMessageView() }
             .sheet(isPresented: $showPinEditor) { PinEditorView() }
-            .onDisappear { bridge.setViewing("") }
+            // NO onDisappear-setViewing here! (TAB-LAW, field IMG_3659/3662: this
+            // fired when the chat was PUSHED — after ChatView.onAppear had set the
+            // address — and wiped it, so the floating bar stayed over the chat.)
+            // ChatView.onAppear/onDisappear own the viewing state now.
         }
     }
 

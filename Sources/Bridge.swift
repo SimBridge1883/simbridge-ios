@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+import AVFoundation
+import UserNotifications
+import UIKit
 
 /// SIMBridge state machine (v2.1) — pure parser/store over the native control
 /// leg (NativeLink.swift). OPTION B (user 2026-12-12): the web app is GONE —
@@ -29,6 +32,62 @@ final class Bridge: ObservableObject {
 
     private var sawBootstrap = false
     private var lastRing: String?
+    /// 3.95 DIAL-ECHO LAW (field: dialing FROM the iPhone echoed a CallKit
+    /// incoming-ring — the GSM ringback of our own dial arrived as call.state
+    /// ringing). True from dial() until idle; suppresses the CallKit ring while
+    /// our own dial is in flight. A local ringback tone replaces it.
+    private var ownDial = false
+    /// Local ringback while dialing from this iPhone (Apple-like: audible until
+    /// the far side answers). Plays on the keepalive .playback session.
+    private var ringback: AVAudioPlayer?
+
+    private func startRingback() {
+        guard ringback == nil,
+              let url = Bundle.main.url(forResource: "ringtone", withExtension: "wav"),
+              let p = try? AVAudioPlayer(contentsOf: url) else { return }
+        p.numberOfLoops = -1
+        p.volume = 0.45
+        p.prepareToPlay()
+        p.play()
+        ringback = p
+        log.add("DIAL: local ringback ON")
+    }
+
+    private func stopRingback(_ why: String) {
+        if ringback != nil {
+            ringback?.stop()
+            ringback = nil
+            log.add("DIAL: local ringback OFF (\(why))")
+        }
+    }
+
+    /// SMS banner for the BEACON WAKE path: the app relaunches headless with
+    /// nothing on screen — surface the message as a local notification.
+    private func notifySMS(from: String, body: String) {
+        let active = UIApplication.shared.applicationState == .active
+        let viewingHere = viewedAddress == from || normalized(viewedAddress) == normalized(from)
+        if active && viewingHere { return }   // user is reading this very chat
+        let content = UNMutableNotificationContent()
+        content.title = resolveName(from) ?? from
+        content.body = body.isEmpty ? "📷 Media message" : body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "sms-\(Int(Date().timeIntervalSince1970 * 1000))",
+                                        content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+        log.add("NOTIF: SMS banner from \(content.title)")
+    }
+
+    /// Missed-call banner (ringing → idle without an answer).
+    private func notifyMissed(_ number: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Missed call"
+        content.body = resolveName(number) ?? (number.isEmpty ? "Unknown" : number)
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "missed-\(Int(Date().timeIntervalSince1970 * 1000))",
+                                        content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+        log.add("NOTIF: missed call banner (\(content.body))")
+    }
     private var tickTimer: Timer?
     let log = ConnectionLog.shared
 
@@ -103,6 +162,8 @@ final class Bridge: ObservableObject {
         let num = number.trimmingCharacters(in: .whitespaces)
         guard !num.isEmpty else { return }
         call = .dialing(number: num, name: resolveName(num))
+        ownDial = true
+        startRingback()
         send(["t": "dial", "number": num])
     }
     func sendSMS(_ to: String, _ body: String) { send(["t": "sms.send", "to": to, "body": body]) }
@@ -210,6 +271,7 @@ final class Bridge: ObservableObject {
                 otp = OTPInfo(code: otpCode, from: from)
                 log.add("OTP: \(otpCode) from \(from) — card shown")
             }
+            notifySMS(from: from, body: body)
         case "sms.sent":
             toast = (d["ok"] as? Bool ?? false) ? "Message sent" : "Send failed"
         case "call.ring":
@@ -226,15 +288,27 @@ final class Bridge: ObservableObject {
                 lastRing = n.isEmpty ? lastRing : n
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 call = .ringing(number: num, name: resolveName(num))
-                CallCenter.shared.bridgeRing(number: num, name: resolveName(num))
+                if ownDial {
+                    // DIAL-ECHO LAW: this is the GSM ringback of OUR OWN dial —
+                    // do NOT raise a CallKit incoming call for it; the native
+                    // overlay + local ringback tone carry the feedback.
+                    log.add("CALL: own-dial ringing — CallKit ring suppressed")
+                } else {
+                    CallCenter.shared.bridgeRing(number: num, name: resolveName(num))
+                }
                 NativeLink.shared.prime()
             case "offhook":
                 let num = n.isEmpty ? (lastRing ?? "") : n
+                stopRingback("answered")
                 call = .active(number: num, name: resolveName(num), t: 0)
                 callSeconds = 0
                 CallCenter.shared.bridgeConnected(number: num, name: resolveName(num))
                 NativeLink.shared.start()
             case "idle":
+                // MISSED-CALL LAW: ringing → idle without offhook = missed.
+                if case .ringing(let mn, _) = call, !mn.isEmpty { notifyMissed(mn) }
+                stopRingback("idle")
+                ownDial = false
                 if case .dialing = call { toast = "Call failed — no answer" }
                 call = .idle
                 callSeconds = 0

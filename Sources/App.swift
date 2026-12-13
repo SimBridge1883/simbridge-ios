@@ -1,6 +1,7 @@
 import UIKit
 import SwiftUI
 import AVFoundation
+import UserNotifications
 
 // MARK: - Connection log (mini "Delivery Log" — every step with a reason)
 
@@ -80,6 +81,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
 
         startKeepalive()
+
+        // SMS/Missed-call banners need authorization once (beacon-wake relaunch
+        // posts them headless; without a prior grant they are dropped).
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
 
         // OPTION B: BLE beacon wake — a killed app relaunched by the Android
         // iBeacon arrives with the .location key and NO UI scene; connect the
