@@ -119,14 +119,18 @@ struct GlassTabBar: View {
         .background(
             RoundedRectangle(cornerRadius: 30, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .opacity(0.88)
+                .opacity(0.72)                       // true liquid-glass translucency
         )
         .overlay(
             RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                .stroke(
+                    LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08)],
+                                   startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.6
+                )
         )
-        .shadow(color: .black.opacity(0.30), radius: 12, y: 5)
-        .padding(.horizontal, 16)
+        .shadow(color: .black.opacity(0.22), radius: 16, y: 8)
+        .padding(.horizontal, 18)
     }
 
     private func tabBtn(_ tag: Int, _ icon: String, _ label: String) -> some View {
@@ -149,7 +153,8 @@ struct GlassTabBar: View {
                 if selected == tag {
                     // iOS-26-style glass bubble that SLIDES between tabs
                     Capsule()
-                        .fill(Color.white.opacity(0.13))
+                        .fill(Color.white.opacity(0.10))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.5))
                         .matchedGeometryEffect(id: "pill", in: pillNS)
                 }
             }
@@ -1182,13 +1187,9 @@ struct MessagesView: View {
                         }
                     }
             }
-            .simultaneousGesture(TapGesture().onEnded {
-                local.markRead(r.th.address)
-                if let i = bridge.threads.firstIndex(where: { $0.address == r.th.address }) {
-                    bridge.threads[i].unread = 0
-                }
-                bridge.setViewing(r.th.address)
-            })
+            // OPEN-LAW (field: taps sometimes swallowed — mutating bridge.threads
+            // inside a simultaneousGesture raced the push and cancelled it).
+            // Navigation-only here; read-state is handled inside ChatView.onAppear.
             .contextMenu {
                 Button { local.togglePin(r.th.address) } label: {
                     Label(r.pinned ? "Unpin" : "Pin", systemImage: "pin.fill")
@@ -1362,6 +1363,7 @@ struct AvatarView: View {
 struct ChatView: View {
     var address: String
     @ObservedObject var bridge = Bridge.shared
+    @ObservedObject var local = MsgLocalStore.shared
     @State private var draft = ""
     @FocusState private var composerFocus: Bool
 
@@ -1392,7 +1394,17 @@ struct ChatView: View {
         }
         .navigationTitle(title())
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { bridge.setViewing(address) }
+        .onAppear {
+            bridge.setViewing(address)
+            // read-state moved here (OPEN-LAW): mutating threads during the
+            // row tap raced the push; by now the chat is safely on screen.
+            local.markRead(address)
+            if let i = bridge.threads.firstIndex(where: { $0.address == address }) {
+                if bridge.threads[i].unread != 0 {
+                    bridge.threads[i].unread = 0
+                }
+            }
+        }
         .onDisappear { bridge.setViewing("") }
     }
 

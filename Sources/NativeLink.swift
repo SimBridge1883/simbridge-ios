@@ -53,8 +53,9 @@ final class NativeLink: NSObject {
     private var downBytes = 0                        // far-side bytes received + played
     private var meterTimer: Timer?
     private var muted = false
-    private var speaker = false { didSet { playGain = speaker ? 2.5 : 0.9 } }
-    private var playGain: Float = 0.9
+    private var speaker = false { didSet { playGain = speaker ? 3.0 : 2.2 } }
+    private var playGain: Float = 2.2   // VOLUME LAW (field: far side too quiet —
+                                        // raised from page parity 0.9; soft-limited)
 
     private let PCM16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
 
@@ -478,7 +479,8 @@ final class NativeLink: NSObject {
                 let x = Float(src[i]) / 32768.0
                 dcx = dcx + 0.002 * (x - dcx)
                 var y = (x - dcx) * playGain
-                y = y > 1 ? 1 : (y < -1 ? -1 : y)
+                // soft limiter — loudness without hard-clip crackle
+                y = tanhf(y * 1.1) / tanhf(1.1)
                 dst[i] = Int16(y < 0 ? y * 32768 : y * 32767)
             }
         }

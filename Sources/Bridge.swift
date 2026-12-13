@@ -272,14 +272,22 @@ final class Bridge: ObservableObject {
 
     func resolveName(_ num: String) -> String? {
         guard !num.isEmpty else { return nil }
-        if let c = contacts.first(where: { normalized($0.num) == normalized(num) }) {
-            return c.name.isEmpty ? nil : c.name
+        // NAME-MATCH LAW (field IMG_3659/3660: contacts stored as +98…, events as
+        // 0…/local formats — 9-digit suffix failed when the store had country
+        // codes with different trunk prefixes). Match on the shared TAIL:
+        // progressively 4→11 digits, first hit wins; digits-only compare.
+        let d = num.filter { $0.isNumber }
+        for take in [11, 10, 9, 8, 7, 6, 5, 4] {
+            guard d.count >= take else { continue }
+            let tail = String(d.suffix(take))
+            if let c = contacts.first(where: { $0.num.filter { $0.isNumber }.hasSuffix(tail) }),
+               !c.name.isEmpty { return c.name }
         }
         if let th = threads.first(where: { normalized($0.address) == normalized(num) }), !th.name.isEmpty { return th.name }
         return nil
     }
 
     func normalized(_ num: String) -> String {
-        String(num.filter { $0.isNumber }.suffix(9))
+        String(num.filter { $0.isNumber }.suffix(10))
     }
 }
