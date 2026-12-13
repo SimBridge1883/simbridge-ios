@@ -191,7 +191,7 @@ final class Bridge: ObservableObject {
     /// PhotosPicker item (bytes already loaded). Preview thumbnails ride along.
     func sendMediaData(_ data: Data, name: String, mime: String, localPath: String?, preview: Data?) {
         guard data.count > 0, data.count <= Bridge.mediaCap else { toast = "File too large (max 50 MB)"; return }
-        guard connected else { toast = "Not connected"; return }
+        guard linked else { toast = "Not connected"; return }
         let id = UUID().uuidString
         DispatchQueue.main.async {
             let m = SBMedia(id: id, name: name, mime: mime, size: data.count, outgoing: true)
@@ -223,7 +223,7 @@ final class Bridge: ObservableObject {
         var i = 0
         var lastTick = Date()
         while offset < data.count {
-            if !connected { break }   // transport died — abort below
+            if !linked { break }   // transport died — abort below
             let end = min(offset + chunkSize, data.count)
             let sub = data.subdata(in: offset..<end)
             send(["t": "file.chunk", "id": id, "i": i, "b64": sub.base64EncodedString()])
@@ -239,7 +239,7 @@ final class Bridge: ObservableObject {
                 DispatchQueue.main.async { self.entry(id)?.progress = min(0.99, p) }
             }
         }
-        let done = offset >= data.count && connected
+        let done = offset >= data.count && linked
         if done {
             send(["t": "file.end", "id": id])
             log.add("MEDIA: sent \(i) chunks ✓")
@@ -586,17 +586,20 @@ final class Bridge: ObservableObject {
 }
 
 // MARK: - BUILD-30 media entry (device-to-device transfer list row)
-final class SBMedia: Identifiable {
+final class SBMedia: Identifiable, ObservableObject {
+    // ObservableObject (CI error law): TransferRow observes instances directly
+    // via @ObservedObject — progress/failed/localPath publish per-row updates.
+
     let id: String
     var name: String
     var mime: String
     var size: Int
     var ts: Date
     var outgoing: Bool
-    var localPath: String?
+    @Published var localPath: String?
     var preview: Data?
-    var progress: Double = 1.0
-    var failed = false
+    @Published var progress: Double = 1.0
+    @Published var failed = false
 
     var isImage: Bool {
         if mime.hasPrefix("image/") { return true }

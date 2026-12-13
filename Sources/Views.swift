@@ -1997,7 +1997,7 @@ extension View {
 // TUNNEL (plain HTTP, no TLS pain): files.list / file.thumb / file.get /
 // files.browse — token-gated, identical to the 3.77 web app.
 
-private struct CatMeta: Identifiable {
+struct CatMeta: Identifiable {
     let kind: String; let title: String; let color: Color; let icon: String
     var id: String { kind }
 }
@@ -2010,7 +2010,7 @@ private extension Color {
     }
 }
 
-private let TWINIMY_CATS: [CatMeta] = [
+let TWINIMY_CATS: [CatMeta] = [
     .init(kind: "photos",    title: "Photos",     color: Color(hex: 0xE8A33D), icon: "photo.on.rectangle"),
     .init(kind: "videos",    title: "Videos",     color: Color(hex: 0xE5535F), icon: "video.fill"),
     .init(kind: "documents", title: "Documents",  color: Color(hex: 0x4285F4), icon: "doc.text.fill"),
@@ -2021,7 +2021,7 @@ private let TWINIMY_CATS: [CatMeta] = [
     .init(kind: "apps",      title: "Apps (APK)", color: Color(hex: 0x5B67E8), icon: "square.and.arrow.down.on.square.fill")
 ]
 
-private struct RemoteFile: Identifiable {
+struct RemoteFile: Identifiable {
     let id: Int64
     let name: String
     let mime: String
@@ -2079,8 +2079,10 @@ struct FilesTabView: View {
                                      mime: mime, localPath: nil, preview: mime.hasPrefix("image/") ? data : nil)
             }
         }
-        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowMultiple: false) { res in
-            if case .success(let url) = res { bridge.sendFileURL(url) }
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item], allowsMultipleSelection: false) { res in
+            // NEW-SDK LAW (CI Xcode 27): the label is allowsMultipleSelection and
+            // the completion ALWAYS hands back [URL] — even for single selection.
+            if case .success(let urls) = res, let url = urls.first { bridge.sendFileURL(url) }
         }
         .sheet(item: Binding(get: { shareURL.map(ShareItem.init) }, set: { shareURL = $0?.url })) { it in
             ActivityShareSheet(items: [it.url])
