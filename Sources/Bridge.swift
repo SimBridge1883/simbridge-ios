@@ -64,29 +64,38 @@ final class Bridge: ObservableObject {
     /// SMS banner for the BEACON WAKE path: the app relaunches headless with
     /// nothing on screen — surface the message as a local notification.
     private func notifySMS(from: String, body: String) {
-        let active = UIApplication.shared.applicationState == .active
-        let viewingHere = viewedAddress == from || normalized(viewedAddress) == normalized(from)
-        if active && viewingHere { return }   // user is reading this very chat
-        let content = UNMutableNotificationContent()
-        content.title = resolveName(from) ?? from
-        content.body = body.isEmpty ? "📷 Media message" : body
-        content.sound = .default
-        let req = UNNotificationRequest(identifier: "sms-\(Int(Date().timeIntervalSince1970 * 1000))",
-                                        content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
-        log.add("NOTIF: SMS banner from \(content.title)")
+        // MAIN-QUEUE LAW: applicationState / UNUserNotificationCenter run on
+        // the main thread only (apply() delivers WS events there today, but
+        // keep this safe if a wake-path ever calls it off-main).
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let active = UIApplication.shared.applicationState == .active
+            let viewingHere = self.viewedAddress == from || self.normalized(self.viewedAddress) == self.normalized(from)
+            if active && viewingHere { return }   // user is reading this very chat
+            let content = UNMutableNotificationContent()
+            content.title = self.resolveName(from) ?? from
+            content.body = body.isEmpty ? "📷 Media message" : body
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "sms-\(Int(Date().timeIntervalSince1970 * 1000))",
+                                            content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req)
+            self.log.add("NOTIF: SMS banner from \(content.title)")
+        }
     }
 
     /// Missed-call banner (ringing → idle without an answer).
     private func notifyMissed(_ number: String) {
-        let content = UNMutableNotificationContent()
-        content.title = "Missed call"
-        content.body = resolveName(number) ?? (number.isEmpty ? "Unknown" : number)
-        content.sound = .default
-        let req = UNNotificationRequest(identifier: "missed-\(Int(Date().timeIntervalSince1970 * 1000))",
-                                        content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
-        log.add("NOTIF: missed call banner (\(content.body))")
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Missed call"
+            content.body = self.resolveName(number) ?? (number.isEmpty ? "Unknown" : number)
+            content.sound = .default
+            let req = UNNotificationRequest(identifier: "missed-\(Int(Date().timeIntervalSince1970 * 1000))",
+                                            content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req)
+            self.log.add("NOTIF: missed call banner (\(content.body))")
+        }
     }
     private var tickTimer: Timer?
     let log = ConnectionLog.shared
@@ -300,9 +309,11 @@ final class Bridge: ObservableObject {
             case "offhook":
                 let num = n.isEmpty ? (lastRing ?? "") : n
                 stopRingback("answered")
+                let wasOwnDial = ownDial
+                ownDial = false
                 call = .active(number: num, name: resolveName(num), t: 0)
                 callSeconds = 0
-                CallCenter.shared.bridgeConnected(number: num, name: resolveName(num))
+                CallCenter.shared.bridgeConnected(number: num, name: resolveName(num), selfDialed: wasOwnDial)
                 NativeLink.shared.start()
             case "idle":
                 // MISSED-CALL LAW: ringing → idle without offhook = missed.

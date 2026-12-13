@@ -59,11 +59,23 @@ final class CallCenter: NSObject, CXProviderDelegate {
     /// Bridge saw offhook — the call is connected.
     /// - Parameters: identity for the LATE-CARD path (ring was lost, the user
     ///   answered on the Android, and call.restore arrived with state == .none).
-    func bridgeConnected(number: String, name: String?) {
+    ///   `selfDialed` = the dial originated from THIS iPhone (BUILD-28 CRASH
+    ///   LAW, field: own-dial crashed mid-call). A self-dialed call has NO
+    ///   CallKit call — reporting the LATE-CARD here raised a PHANTOM incoming
+    ///   card mid-call; CallKit re-activated the session under the RUNNING
+    ///   graph (no rebind) and the app crashed. Self-dialed calls live
+    ///   entirely in-app; only ring-answered calls surface in CallKit.
+    func bridgeConnected(number: String, name: String?, selfDialed: Bool = false) {
         guard state != .connected else { return }
         if state == .incoming {
             if !answerSeen { answerSeen = true; requestAnswer() }
             markConnected()
+            return
+        }
+        if selfDialed {
+            state = .connected
+            answerSeen = true
+            uuid = nil
             return
         }
         // 3.90 LATE-CARD with real identity (field: the card said "SIMBridge
