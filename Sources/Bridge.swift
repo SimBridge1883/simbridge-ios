@@ -177,7 +177,14 @@ final class Bridge: ObservableObject {
     }
     func sendSMS(_ to: String, _ body: String) { send(["t": "sms.send", "to": to, "body": body]) }
     func answer() {
-        NativeLink.shared.start()
+        // BUILD-29 RACE LAW: do NOT self-activate here. The user just tapped
+        // Answer (card or in-app → CXAnswerCallAction fulfilled) — CallKit is
+        // activating the audio session RIGHT NOW, and our own setCategory/
+        // setActive racing it is an uncatchable ObjC exception (field: incoming
+        // call crashed ~3 s after answer). callKitAudioActivated() (didActivate)
+        // starts the graph on the session CallKit hands us — the only
+        // activation this path needs. Self-activation stays ONLY for the
+        // late-card path (answered on the Android hardware, no CallKit call).
         send(["t": "call.answer"])
     }
     func endCall()                     { send(["t": "call.end"]) }
@@ -314,7 +321,12 @@ final class Bridge: ObservableObject {
                 call = .active(number: num, name: resolveName(num), t: 0)
                 callSeconds = 0
                 CallCenter.shared.bridgeConnected(number: num, name: resolveName(num), selfDialed: wasOwnDial)
-                NativeLink.shared.start()
+                // BUILD-29 RACE LAW: with a real CallKit call (answered on the
+                // iPhone card) didActivate owns the graph start — a self-start
+                // here would fight CallKit's session activation. Self-activate
+                // ONLY for the late-card/restore path (answered on the Android;
+                // CallKit never fires and the card never activates a session).
+                if !CallCenter.shared.callKitCallLive { NativeLink.shared.start() }
             case "idle":
                 // MISSED-CALL LAW: ringing → idle without offhook = missed.
                 if case .ringing(let mn, _) = call, !mn.isEmpty { notifyMissed(mn) }

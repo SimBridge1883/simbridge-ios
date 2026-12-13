@@ -20,6 +20,15 @@ final class CallCenter: NSObject, CXProviderDelegate {
     private var uuid: UUID?
     private var state: CallState = .none
     private var answerSeen = false
+    /// BUILD-29 RACE LAW (field: incoming call crashed ~3 s after answer).
+    /// True while a REAL CallKit call is live (answered on the iPhone card or
+    /// the in-app button, which fulfils the CXAnswerCallAction). Bridge then
+    /// leaves the audio session ENTIRELY to CallKit: our own setCategory/
+    /// setActive fired at the same instant as CallKit's activation is a
+    /// concurrent-second-activation — an uncatchable ObjC exception. Late-card
+    /// calls (answered on the Android hardware) keep this false, so the graph
+    /// self-activates exactly like the 3.90-era path.
+    private(set) var callKitCallLive = false
 
     private enum CallState { case none, incoming, connected, ended }
 
@@ -99,7 +108,18 @@ final class CallCenter: NSObject, CXProviderDelegate {
     /// Bridge saw idle — the call is over.
     func bridgeEnded() {
         if state == .incoming || state == .connected { endNative() }
-        else { state = .none; uuid = nil }
+        else { state = .none; uuid = nil; callKitCallLive = false }
+    }
+
+    /// The user answered from the IN-APP ring buttons (not the system card).
+    /// Fulfil the pending CXAnswerCallAction NOW so CallKit — not our code —
+    /// performs the one and only session activation (BUILD-29 RACE LAW).
+    func answerFromApp() {
+        if state == .incoming, !answerSeen {
+            answerSeen = true
+            callKitCallLive = true
+            requestAnswer()
+        }
     }
 
     // MARK: - Native-driven transitions
@@ -139,19 +159,22 @@ final class CallCenter: NSObject, CXProviderDelegate {
     func providerDidReset(_ provider: CXProvider) {
         state = .none
         uuid = nil
+        callKitCallLive = false
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         state = .connected
         action.fulfill()
-        answerSeen = true
-        onAnswer?()   // → Bridge.answer() (+ AudioEngine warm path)
+        callKitCallLive = true
+        if !answerSeen { answerSeen = true; onAnswer?() }   // → Bridge.answer()
+        else { /* answered via answerFromApp — call.answer already sent */ }
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         action.fulfill()
         let wasIncoming = (state == .incoming)
         state = .ended
+        callKitCallLive = false
         uuid = nil
         if wasIncoming { onDecline?() }   // → Bridge.endCall()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { if self.state == .ended { self.state = .none } }

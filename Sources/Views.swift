@@ -1701,6 +1701,14 @@ struct LogSheet: View {
             }
             .navigationTitle("Connection log")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                // FIELD BUILD BADGE: every field round shows exactly which build
+                // is running — no more guessing from screenshots.
+                Text("SIMBridge v2.0 (build \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .padding(.bottom, 6)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() } }
             }
@@ -1810,8 +1818,11 @@ struct CallOverlayView: View {
                             bridge.endCall()
                         }
                         CircleButton(icon: "phone.fill", color: .green, size: 76) {
+                            // BUILD-29 RACE LAW: fulfil the CXAnswerCallAction
+                            // FIRST so CallKit owns the one activation; never
+                            // NativeLink.start() here (it raced CallKit → crash).
+                            CallCenter.shared.answerFromApp()
                             bridge.answer()
-                            NativeLink.shared.start()
                         }
                     }
                     .padding(.bottom, 60)
