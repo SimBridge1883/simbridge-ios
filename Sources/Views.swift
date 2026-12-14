@@ -1914,7 +1914,7 @@ struct DTMFGrid: View {
                         .font(.system(size: 26, weight: .medium))
                         .foregroundColor(.white)
                         .frame(width: 70, height: 70)
-                        .background(pressed == k ? Color.blue : Color(.quaternaryLabel.opacity(0.35)), in: Circle())
+                        .background(pressed == k ? Color.blue : Color(UIColor.quaternaryLabel).opacity(0.35), in: Circle())
                         .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
                 }
                 .buttonStyle(.plain)
