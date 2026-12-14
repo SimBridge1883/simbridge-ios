@@ -387,8 +387,14 @@ final class Bridge: ObservableObject {
         send(["t": "call.answer"])
     }
     func endCall()                     { send(["t": "call.end"]) }
-    func setMute(_ on: Bool)           { callMuted = on; NativeLink.shared.setMuted(on); send(["t": "call.mute", "on": on]) }
-    func setSpeaker(_ on: Bool)        { callSpeaker = on; NativeLink.shared.setSpeaker(on); send(["t": "call.speaker", "on": on]) }
+    // BUTTONS LAW (field build 34: in-call mute/speaker felt dead). Both act
+    // ONLY on the iPhone now: mute stops the uplink frames (the engine already
+    // mutes the Poco mic — muteMic law), speaker switches the iPhone output.
+    // The old Android sends were harmful: call.speaker opened the POCO's
+    // speakerphone (acoustic echo in the room), call.mute's
+    // setMicrophoneMute is a no-op on MIUI and only confused the feedback.
+    func setMute(_ on: Bool)           { callMuted = on; NativeLink.shared.setMuted(on) }
+    func setSpeaker(_ on: Bool)        { callSpeaker = on; NativeLink.shared.setSpeaker(on) }
     func sendDTMF(_ digit: String)     { send(["t": "call.dtmf", "digit": digit]) }
     func ringDevice()                  { send(["t": "dev.ring"]) }
     func buzzDevice()                  { send(["t": "dev.vibrate"]) }

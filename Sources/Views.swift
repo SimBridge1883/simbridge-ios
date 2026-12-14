@@ -1851,12 +1851,15 @@ struct CallOverlayView: View {
                 } else if bridge.call.isOnActiveCall {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 18) {
                         GridBtn(icon: "mic.slash.fill", label: "mute", active: bridge.callMuted) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             bridge.setMute(!bridge.callMuted)
                         }
                         GridBtn(icon: "circle.grid.3x3.fill", label: "keypad", active: dtmfOpen) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             withAnimation(.easeInOut(duration: 0.18)) { dtmfOpen.toggle() }
                         }
                         GridBtn(icon: "speaker.wave.3.fill", label: "speaker", active: bridge.callSpeaker) {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             bridge.setSpeaker(!bridge.callSpeaker)
                         }
                     }

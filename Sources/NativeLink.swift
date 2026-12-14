@@ -147,7 +147,10 @@ final class NativeLink: NSObject {
     private func scheduleReconnect() {
         guard wantControl else { return }
         reconnectTimer?.invalidate()
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+        // GLITCH LAW (field build 34: "Socket is not connected" churn mid-call;
+        // each 1.5 s reconnect gap = an audible downlink hiccup). Reconnect in
+        // 0.4 s — the graph keeps running through it (GRAPH-PERSISTENCE LAW).
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             guard let self, self.wantControl else { return }
             self.ws = nil
             self.receiveActive = false
@@ -295,12 +298,19 @@ final class NativeLink: NSObject {
         wantUp = true
         audioQ.async { [weak self] in
             guard let self else { return }
-            // BUILD-28 REVERT LAW (field: own-dial crash). The "adopt, don't
-            // restart" shortcut from build 27 was UNSAFE: CallKit may activate
-            // (or re-activate) the session AFTER our self-activated start — the
-            // engine must ALWAYS be rebound here, stopped and restarted on the
-            // live CallKit activation. This is the field-proven path from
-            // builds 24–26; do not shortcut it again.
+            // LATENCY LAW v2 (field build 34: answer→voice felt ~3 s; the log
+            // showed graph RUNNING twice — a self-start racing didActivate,
+            // then didActivate stop+restarting the HEALTHY graph ≈ 2-3 s of
+            // silence). The build-27 "adopt" shortcut was reverted on a WRONG
+            // crash theory — the .ips proved the crash was the Int16 overflow
+            // in play() (fixed) and the phantom late-card (fixed via
+            // selfDialed). Adopting a HEALTHY running graph is safe now and
+            // removes the double start. If the graph is NOT running (late
+            // activation, route change), do the full start/rebind.
+            if self.engineReady {
+                self.log.add("AUDIO: CallKit activated — healthy graph ADOPTED (no restart)")
+                return
+            }
             self.log.add("AUDIO: CallKit activated — (re)starting the graph")
             if self.engineReady || self.tapInstalled { self._stopLocked() }
             self._startLocked()
