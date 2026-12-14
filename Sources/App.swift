@@ -82,6 +82,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         startKeepalive()
 
+        // NOTIF-TAP LAW: banners must be tappable — the delegate routes the tap
+        // to Bridge.handleNotifTap (SMS → that chat, Files → the Files tab).
+        UNUserNotificationCenter.current().delegate = NotificationCenterProxy.shared
+
         // SMS/Missed-call banners need authorization once (beacon-wake relaunch
         // posts them headless; without a prior grant they are dropped).
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
@@ -869,5 +873,27 @@ final class QRScanner: UIViewController, AVCaptureMetadataOutputObjectsDelegate 
         session.stopRunning()
         onCode?(s)
         dismiss(animated: true)
+    }
+}
+
+// MARK: - NOTIF-TAP LAW: foreground banner presentation + tap routing.
+/// A tiny stable delegate object (AppDelegate itself is recreated on launches).
+final class NotificationCenterProxy: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationCenterProxy()
+
+    /// Show our banners EVEN while the app is foregrounded (SMS in another chat
+    /// must still be visible; the "currently viewing this chat" case is already
+    /// suppressed at the source in Bridge.notifySMS).
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        Bridge.shared.handleNotifTap(response.notification.request.content.userInfo)
+        completionHandler()
     }
 }

@@ -32,6 +32,11 @@ final class Bridge: ObservableObject {
     // BUILD-30 MEDIA: device-to-device file/photo transfer over the LAN bridge
     // (NOT SMS — plain files across the WS link, $0, no cloud).
     @Published var media: [SBMedia] = []
+    // NOTIF-TAP NAVIGATION: a tapped SMS banner must land INSIDE that chat.
+    // pendingChatAddress is consumed by MessagesView (push + clear);
+    // pendingTab switches the Files tab for file banners.
+    @Published var pendingChatAddress: String = ""
+    @Published var pendingTab: Int?
 
     private var sawBootstrap = false
     private var lastRing: String?
@@ -79,6 +84,7 @@ final class Bridge: ObservableObject {
             content.title = self.resolveName(from) ?? from
             content.body = body.isEmpty ? "📷 Media message" : body
             content.sound = .default
+            content.userInfo = ["address": from]
             let req = UNNotificationRequest(identifier: "sms-\(Int(Date().timeIntervalSince1970 * 1000))",
                                             content: content, trigger: nil)
             UNUserNotificationCenter.current().add(req)
@@ -171,6 +177,7 @@ final class Bridge: ObservableObject {
                 content.title = "File received"
                 content.body = s.name
                 content.sound = .default
+                content.userInfo = ["tab": "files"]
                 let req = UNNotificationRequest(identifier: "file-\(id)", content: content, trigger: nil)
                 UNUserNotificationCenter.current().add(req)
             }
@@ -184,6 +191,19 @@ final class Bridge: ObservableObject {
             if let m = self.entry(id) { m.failed = true }
         }
         log.add("MEDIA: transfer aborted (\(id))")
+    }
+
+    /// User tapped a local notification banner (AppDelegate → here).
+    func handleNotifTap(_ info: [AnyHashable: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let addr = info["address"] as? String, !addr.isEmpty {
+                self.pendingChatAddress = addr
+                self.log.add("NOTIF: opening chat \(addr)")
+            } else if (info["tab"] as? String) == "files" {
+                self.pendingTab = 4
+            }
+        }
     }
 
     // MARK: sending
@@ -537,10 +557,21 @@ final class Bridge: ObservableObject {
             }
         case "call.restore":
             let n = jstr(d, "number")
-            lastRing = n
-            call = .active(number: n, name: resolveName(n), t: 0)
-            CallCenter.shared.bridgeConnected(number: n, name: resolveName(n))
-            NativeLink.shared.start()
+            if ownDial {
+                // OUTGOING-ECHO LAW (field build 32: the mid-call reconnect
+                // restore raised the CallKit banner with "Unknown" during OUR
+                // dial). Our call: no card, keep the dialed number on screen.
+                let dn: String
+                if case .dialing(let d2, _) = call { dn = d2 } else { dn = lastRing ?? n }
+                call = .active(number: dn, name: resolveName(dn), t: 0)
+                CallCenter.shared.bridgeConnected(number: dn, name: resolveName(dn), selfDialed: true)
+                NativeLink.shared.start()
+            } else {
+                lastRing = n
+                call = .active(number: n, name: resolveName(n), t: 0)
+                CallCenter.shared.bridgeConnected(number: n, name: resolveName(n))
+                NativeLink.shared.start()
+            }
         case "hd.state":
             hdLive = d["on"] as? Bool ?? false
         case "dtmf.ack":

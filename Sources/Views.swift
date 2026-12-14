@@ -76,6 +76,14 @@ struct RootView: View {
             }
         }
         .tint(.blue)
+        .onChange(of: bridge.pendingChatAddress) { addr in
+            // NOTIF-TAP LAW: SMS banner tapped → show the Messages tab;
+            // MessagesView consumes the address and pushes the chat.
+            if !addr.isEmpty { selectedTab = 0 }
+        }
+        .onChange(of: bridge.pendingTab) { t in
+            if let t { selectedTab = t; bridge.pendingTab = nil }
+        }
         .animation(.easeInOut(duration: 0.2), value: bridge.toast)
         .animation(.easeInOut(duration: 0.25), value: bridge.otp?.id)
         .animation(.easeInOut(duration: 0.2), value: bridge.call.isLive)
@@ -1080,6 +1088,7 @@ struct MessagesView: View {
     @State private var showNew = false
     @State private var selectMode = false
     @State private var selected: Set<String> = []
+    @State private var navPath: [String] = []
     @State private var showPinEditor = false
 
     private struct Row_ { let th: SBThread; let name: String; let pinned: Bool }
@@ -1100,7 +1109,7 @@ struct MessagesView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             Group {
                 if rows.isEmpty {
                     VStack(spacing: 10) {
@@ -1164,6 +1173,13 @@ struct MessagesView: View {
             .animation(.easeInOut(duration: 0.15), value: selected)
             .navigationDestination(for: String.self) { addr in
                 ChatView(address: addr)
+            }
+            .onChange(of: bridge.pendingChatAddress) { addr in
+                // NOTIF-TAP LAW: a tapped SMS banner opens THAT chat. Consume
+                // the pending address once (RootView already switched the tab).
+                guard !addr.isEmpty else { return }
+                if navPath.last != addr { navPath.append(addr) }
+                bridge.pendingChatAddress = ""
             }
             .sheet(isPresented: $showNew) { NewMessageView() }
             .sheet(isPresented: $showPinEditor) { PinEditorView() }
@@ -1799,7 +1815,7 @@ struct CallOverlayView: View {
                 Spacer()
 
                 if bridge.call.isOnActiveCall && dtmfOpen {
-                    DTMFGrid { d in
+                    DTMFGrid(pressed: lastDigit) { d in
                         bridge.sendDTMF(d)
                         lastDigit = d
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1887,6 +1903,7 @@ struct CallOverlayView: View {
 
 struct DTMFGrid: View {
     var onKey: (String) -> Void
+    var pressed: String? = nil
     private let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"]
 
     var body: some View {
@@ -1897,7 +1914,8 @@ struct DTMFGrid: View {
                         .font(.system(size: 26, weight: .medium))
                         .foregroundColor(.white)
                         .frame(width: 70, height: 70)
-                        .background(.quinary, in: Circle())
+                        .background(pressed == k ? Color.blue : Color(.quaternaryLabel.opacity(0.35)), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.6))
                 }
                 .buttonStyle(.plain)
             }
@@ -2244,19 +2262,33 @@ struct FilesTabView: View {
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(folders, id: \.self) { f in
-                            Button {
-                                browsePath.append(f)
-                                loadBrowse()
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "folder.fill").foregroundColor(Color(hex: 0x5B67E8))
-                                    Text(f).foregroundColor(.white).font(.system(size: 14)).lineLimit(1)
-                                    Spacer()
-                                }.padding(.vertical, 9).padding(.horizontal, 14)
+                    LazyVStack(spacing: 8) {
+                        if !folders.isEmpty {
+                            // FIELD (IMG_3672): folders were tiny rows wasting the
+                            // width — twinimy-style 2-column cards, big touch targets.
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
+                                ForEach(folders, id: \.self) { f in
+                                    Button {
+                                        browsePath.append(f)
+                                        loadBrowse()
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: "folder.fill")
+                                                .font(.system(size: 30))
+                                                .foregroundColor(Color(hex: 0x5B67E8))
+                                            Text(f)
+                                                .foregroundColor(.white)
+                                                .font(.system(size: 14.5, weight: .semibold))
+                                                .lineLimit(2)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(14)
+                                        .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 16))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12).padding(.top, 8)
                         }
                         ForEach(items) { f in
                             FileRow(file: f, busy: busyFile == f.name) {
@@ -2268,6 +2300,7 @@ struct FilesTabView: View {
                                 .padding(.top, 24)
                         }
                     }
+                    .padding(.bottom, 8)
                 }
             }
             Spacer(minLength: 84)
@@ -2377,28 +2410,30 @@ struct FileRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 if file.isImage || file.isVideo {
                     Group {
                         if let thumb { Image(uiImage: thumb).resizable().scaledToFill() }
                         else { Color(hex: 0x2C2C2E) }
                     }
-                    .frame(width: 44, height: 44).clipped().cornerRadius(8)
+                    .frame(width: 58, height: 58).clipped().cornerRadius(12)
                 } else {
                     Image(systemName: "doc.fill")
-                        .font(.system(size: 18)).foregroundColor(Color(hex: 0x8E8E93))
-                        .frame(width: 44, height: 44)
-                        .background(Color(hex: 0x2C2C2E)).cornerRadius(8)
+                        .font(.system(size: 24)).foregroundColor(Color(hex: 0x8E8E93))
+                        .frame(width: 58, height: 58)
+                        .background(Color(hex: 0x2C2C2E)).cornerRadius(12)
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(file.name).foregroundColor(.white).font(.system(size: 14)).lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(file.name).foregroundColor(.white).font(.system(size: 15, weight: .medium)).lineLimit(1)
                     Text("\(fmtSize(file.size))\(file.dur > 0 ? " · \(fmtDur(file.dur))" : "")\(file.date > 0 ? " · " + fmtDate(file.date) : "")")
-                        .foregroundColor(Color(hex: 0x8E8E93)).font(.system(size: 12))
+                        .foregroundColor(Color(hex: 0x8E8E93)).font(.system(size: 13))
                 }
                 Spacer()
                 if busy { ProgressView().tint(.white) }
             }
-            .padding(.vertical, 7).padding(.horizontal, 14)
+            .padding(.vertical, 10).padding(.horizontal, 12)
+            .background(Color(hex: 0x1C1C1E), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 12)
         }
         .buttonStyle(.plain)
         .onAppear { loadThumb() }
